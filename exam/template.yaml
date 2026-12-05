@@ -125,6 +125,10 @@ Resources:
       ContainerDefinitions:
         - Name: inference
           Image: !Ref ImageInference
+          Environment:
+            - {Name: BATCH_SIZE, Value: "4"}
+            - {Name: BATCH_WAIT_MS, Value: "12"}
+            - {Name: QUEUE_LIMIT, Value: "8"}
           Essential: true
           User: "10001"
           ReadonlyRootFilesystem: true
