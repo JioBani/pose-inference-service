@@ -13,24 +13,24 @@ Parameters:
   ImageInference: {Type: String}
   EcsGpuAmiId: {Type: "AWS::EC2::Image::Id"}
   MinTasks: {Type: Number, Default: 4, AllowedValues: [1, 2, 3, 4]}
-  BatchSize:
+  BatchProfile:
     Type: String
-    Default: "2"
-    AllowedValues: ["1", "2", "4"]
-    Description: For batches of four, set BatchSize to 4 and QueueLimit to at least 4 in the same deployment.
+    Default: b2q2
+    AllowedValues: [b2q2, b4q4]
+    Description: Select the maximum batch size and matching queue capacity together.
   BatchWaitMs: {Type: String, Default: "0", AllowedValues: ["0", "4", "12"]}
   QueuePolicy: {Type: String, Default: lifo, AllowedValues: [fifo, lifo]}
-  QueueLimit:
-    Type: String
-    Default: "2"
-    AllowedValues: ["1", "2", "4", "8", "16", "64"]
-    Description: Maximum queued requests. Choose at least BatchSize. The recommended value for BatchSize 4 is 4.
   LogProfile: {Type: String, Default: verbose, AllowedValues: [verbose, normal]}
   DetFastpath: {Type: String, Default: "1", AllowedValues: ["0", "1"]}
   PoseDecodeFast: {Type: String, Default: "1", AllowedValues: ["0", "1"]}
   PipelinePrefetch: {Type: String, Default: "1", AllowedValues: ["0", "1"]}
   MaxTasks: {Type: Number, Default: 8, AllowedValues: [4, 6, 8]}
   RequestsPerMinutePerTarget: {Type: Number, Default: 90, MinValue: 1}
+
+Mappings:
+  BatchProfiles:
+    b2q2: {Size: "2"}
+    b4q4: {Size: "4"}
 
 Resources:
   AlbSg:
@@ -142,10 +142,10 @@ Resources:
         - Name: inference
           Image: !Ref ImageInference
           Environment:
-            - {Name: BATCH_SIZE, Value: !Ref BatchSize}
+            - {Name: BATCH_SIZE, Value: !FindInMap [BatchProfiles, !Ref BatchProfile, Size]}
             - {Name: BATCH_WAIT_MS, Value: !Ref BatchWaitMs}
             - {Name: QUEUE_POLICY, Value: !Ref QueuePolicy}
-            - {Name: QUEUE_LIMIT, Value: !Ref QueueLimit}
+            - {Name: QUEUE_LIMIT, Value: !FindInMap [BatchProfiles, !Ref BatchProfile, Size]}
             - {Name: LOG_PROFILE, Value: !Ref LogProfile}
             - {Name: DET_FASTPATH, Value: !Ref DetFastpath}
             - {Name: POSE_DECODE_FAST, Value: !Ref PoseDecodeFast}

@@ -65,4 +65,10 @@ The defaults of 16 MiB and 16 million pixels cover the observed maximum of 1,955
 
 The mock engine checks JPEGs, consumes the sampled CPU time on one worker thread and sleeps for simulated GPU work. It returns 133 pairs and triples of zeros for a successful synthetic prediction. An injected prediction error sets each x coordinate to 100. An optional `X-Mock-Image-Key` request header selects a profile key. Its default is the SHA-256 hex digest of the JPEG, so repeated images receive consistent predictions across replicas. The `loop_lag_ms.p99` log field is the 99th percentile of event-loop delay samples in that summary window.
 
-The CloudFormation template deploys an internal load balancer and a GPU-backed ECS service. It sets the batch size to 4, the batch wait to 12 ms, and the pending queue limit to 8. The image mapping supplies the registry address. [Deployment template](exam/template.yaml) · [Image mapping](exam/images.json)
+## Deployment settings
+
+The internal ALB uses `round_robin` across healthy ECS tasks. The service starts with four GPU hosts, runs one task per host and scales to eight hosts at a target of 90 requests per minute per target.
+
+The template uses `QueuePolicy=lifo`, `BatchWaitMs=0` and `BatchProfile=b2q2` (maximum batch size 2 and queue limit 2). If seven surviving L4 hosts can reach 165 correct responses/s only with batches of four, select `BatchProfile=b4q4`. This raises both limits to four. Keep LIFO and the zero batch wait.
+
+The template enables `DET_FASTPATH`, `POSE_DECODE_FAST` and `PIPELINE_PREFETCH` with value `1`. The `LogProfile` parameter sets `LOG_PROFILE` and defaults to `verbose` (10-second summaries). Select `normal` for 30-second summaries. [Deployment template](exam/template.yaml) · [Image mapping](exam/images.json)
