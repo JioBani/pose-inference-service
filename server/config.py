@@ -46,7 +46,9 @@ class Config:
     def from_env(cls) -> "Config":
         integer("MAX_IMAGE_PIXELS", 16000000)
         return cls(
-            backend=choice("BACKEND", "fake", ("real", "fake")),
+            backend=choice("ENGINE", "real", ("real", "mock"))
+            if "ENGINE" in os.environ
+            else choice("BACKEND", "fake", ("real", "fake")),
             precision=choice("PRECISION", "fp32", ("fp32", "det_fp16", "fp16")),
             threads=integer("CPU_THREADS", 4),
             batch=integer("BATCH_SIZE", 4),
@@ -60,7 +62,7 @@ class Config:
             request_deadline=integer("REQUEST_DEADLINE_MS", 10000) / 1000,
             receive_timeout=integer("RECEIVE_TIMEOUT_MS", 10000) / 1000,
             model_timeout=integer("MODEL_TIMEOUT_MS", 10000) / 1000,
-            startup_timeout=integer("STARTUP_TIMEOUT_MS", 90000) / 1000,
+            startup_timeout=integer("STARTUP_TIMEOUT_MS", 110000) / 1000,
             error_limit=integer("MODEL_ERROR_LIMIT", 3),
         )
 

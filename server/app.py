@@ -2,6 +2,7 @@ import json
 import os
 import socket
 import sys
+from importlib.util import find_spec
 
 from admission import Admission
 from aiohttp import web
@@ -15,25 +16,38 @@ from metrics import Metrics
 
 def application(stream=None, capture_native: bool = False) -> web.Application:
     config = Config.from_env()
-    engine = (
-        RealBackend(config.threads, config.precision, config.error_limit, config.model_timeout)
-        if config.backend == "real"
-        else FakeBackend(
+    middlewares = []
+    route_type = Routes
+    if config.backend == "mock":
+        if find_spec("mock_engine") is None:
+            raise ValueError("ENGINE=mock requires the mock test image")
+        from mock_engine import MockEngine, MockRoutes
+
+        engine = MockEngine(config)
+        route_type = MockRoutes
+        middlewares.append(engine.transport)
+    elif config.backend == "real":
+        engine = RealBackend(
+            config.threads, config.precision, config.error_limit, config.model_timeout
+        )
+    else:
+        engine = FakeBackend(
             config.threads,
             integer("STARTUP_MS", 0, 0) / 1000,
             integer("FAKE_BATCH_MS", 10, 0) / 1000,
         )
-    )
     prepare = engine.start_input if isinstance(engine, RealBackend) and engine.prefetch else None
     queue = Admission(config.capacity, config.deadline, config.policy, prepare, config.batch)
     metrics = Metrics(config.log_profile, config.backend == "real", stream)
     if capture_native:
         metrics.native.capture()
     batcher = Batcher(engine, queue, config.batch, config.window, metrics, config.model_timeout)
-    routes = Routes(config, batcher, metrics)
+    routes = route_type(config, batcher, metrics)
     lifecycle = Lifecycle(config, engine, batcher, metrics)
     app = web.Application(
-        client_max_size=config.body_bytes, handler_args={"auto_decompress": False}
+        client_max_size=config.body_bytes,
+        handler_args={"auto_decompress": False},
+        middlewares=middlewares,
     )
     app.router.add_get("/health", routes.health)
     app.router.add_post("/infer", routes.infer)

@@ -88,9 +88,11 @@ class Metrics:
             p95_ms=p95,
         )
 
-        def percentiles(values):
-            pair = np.percentile(values, [50, 95]).round(2).tolist() if values else [None, None]
-            return dict(zip(("p50", "p95"), pair))
+        def percentiles(values, levels=(50, 95)):
+            samples = (
+                np.percentile(values, levels).round(2).tolist() if values else [None] * len(levels)
+            )
+            return {f"p{level}": value for level, value in zip(levels, samples)}
 
         row.update(
             native=self.native.snapshot(),
@@ -98,7 +100,10 @@ class Metrics:
             rejected_all_by_reason=dict(self.rejected + self.http_errors),
             timeouts=dict(self.timeouts),
             queue_wait_ms=percentiles(self.waits),
-            loop_lag_ms={**percentiles(self.loop_lags), "max": max(self.loop_lags, default=None)},
+            loop_lag_ms={
+                **percentiles(self.loop_lags, (50, 95, 99)),
+                "max": max(self.loop_lags, default=None),
+            },
             batch_histogram=dict(Counter(self.sizes)),
             stage_ms={
                 k: percentiles(self.stages[k])

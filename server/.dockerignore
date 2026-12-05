@@ -1,0 +1,6 @@
+**/mock_engine.py
+**/testing
+**/tests
+**/test_*.py
+**/__pycache__
+**/*.pyc

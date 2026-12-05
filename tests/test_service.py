@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import app
 import cv2
 import numpy as np
 from admission import Admission, Busy, Receivers
@@ -319,7 +320,7 @@ class LoggingTests(unittest.TestCase):
 class StartupTests(unittest.TestCase):
     def run_app(self, **settings):
         return subprocess.run(
-            [sys.executable, "-B", str(Path(__file__).resolve().parents[1] / "server/app.py")],
+            [sys.executable, "-B", str(Path(app.__file__).resolve())],
             env={**os.environ, "BACKEND": "fake", "HOST": "127.0.0.1", **settings},
             capture_output=True,
             text=True,
@@ -331,6 +332,12 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertEqual(len((proc.stdout + proc.stderr).splitlines()), 1)
         self.assertEqual(json.loads(proc.stdout)["event"], "config_error")
+
+    def test_production_rejects_missing_mock_engine(self):
+        proc = self.run_app(ENGINE="mock", PYTHONPATH=str(Path(app.__file__).resolve().parent))
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(len((proc.stdout + proc.stderr).splitlines()), 1)
+        self.assertIn("mock test image", json.loads(proc.stdout)["cause"])
 
     def test_bind_error_preserved_without_ready_after_drain(self):
         with socket.socket() as listener:
