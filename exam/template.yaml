@@ -191,7 +191,7 @@ Resources:
         - {Key: stickiness.enabled, Value: "false"}
         - {Key: slow_start.duration_seconds, Value: "0"}
         - {Key: deregistration_delay.timeout_seconds, Value: "15"}
-        - {Key: load_balancing.algorithm.type, Value: least_outstanding_requests}
+        - {Key: load_balancing.algorithm.type, Value: round_robin}
   Listener:
     Type: AWS::ElasticLoadBalancingV2::Listener
     Properties:
