@@ -15,7 +15,7 @@ Parameters:
   MinTasks: {Type: Number, Default: 4, AllowedValues: [1, 2, 3, 4]}
   BatchProfile:
     Type: String
-    Default: b2q2
+    Default: b4q4
     AllowedValues: [b2q2, b4q4]
     Description: Select the maximum batch size and matching queue capacity together.
   BatchWaitMs: {Type: String, Default: "0", AllowedValues: ["0", "4", "12"]}

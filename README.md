@@ -69,6 +69,6 @@ The mock engine checks JPEGs, consumes the sampled CPU time on one worker thread
 
 The internal ALB uses `round_robin` across healthy ECS tasks. The service starts with four GPU hosts, runs one task per host and scales to eight hosts at a target of 90 requests per minute per target.
 
-The template uses `QueuePolicy=lifo`, `BatchWaitMs=0` and `BatchProfile=b2q2` (maximum batch size 2 and queue limit 2). If seven surviving L4 hosts can reach 165 correct responses/s only with batches of four, select `BatchProfile=b4q4`. This raises both limits to four. Keep LIFO and the zero batch wait.
+The template defaults to `BatchProfile=b4q4` (maximum batch size 4 and queue limit 4), `QueuePolicy=lifo` and `BatchWaitMs=0`. Measure correct responses per second on one L4 for each profile. Consider `b2q2` only if B4 throughput is at most 1.05 times B2 throughput and seven times B4 throughput is below 165 correct responses/s. Both profiles use LIFO and zero batch wait by default.
 
 The template enables `DET_FASTPATH`, `POSE_DECODE_FAST` and `PIPELINE_PREFETCH` with value `1`. The `LogProfile` parameter sets `LOG_PROFILE` and defaults to `verbose` (10-second summaries). Select `normal` for 30-second summaries. [Deployment template](exam/template.yaml) · [Image mapping](exam/images.json)
