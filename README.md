@@ -2,6 +2,29 @@
 
 The service detects one person in a JPEG and estimates 133 whole-body keypoints. The GPU image built from `server/Dockerfile.gpu` includes the detector, pose model and weights. It runs on Linux amd64 with an NVIDIA GPU, listens on port 8080, and supports a read-only root filesystem with a writable `/tmp` under UID 10001.
 
+## Server structure
+
+```text
+app.py
+  +-- http_routes -> receivers -> batcher -> admission queue
+  +-- batching -> engine -> preprocess / pose_core -> detector / pose_decode
+  +-- lifecycle -> warm-up, readiness, drain and fail-stop
+  +-- metrics -> request, batch, process and GPU summaries
+```
+
+The HTTP handler reserves a receive slot while reading a JPEG. Once the body arrives, the queue starts its own deadline. One model worker takes up to the configured batch size, selects one person per image and returns both sets of keypoints to the originating request. Engine implementations expose preparation, batch prediction and shutdown. The request ID stays in the HTTP handler.
+
+## Running and testing
+
+```sh
+BUILDX_GIT_INFO=false docker buildx build --platform linux/amd64 --provenance=false --sbom=false --load -t pose-service -f server/Dockerfile.gpu server
+docker run --rm --gpus all --read-only --user 10001:10001 --tmpfs /tmp --cap-drop ALL -p 127.0.0.1:8080:8080 pose-service
+docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL -v "$PWD:/src:ro" -w /src -e PYTHONPATH=/src/server pose-service python -B -m unittest discover -s tests
+ruff check . && ruff format --check .
+```
+
+The CPU suite sends JPEGs over HTTP and checks IDs, coordinates, admission limits, deadlines and model failures with a deterministic model.
+
 ## HTTP API
 
 `GET /health` returns 503 during model loading and warm-up, then 200 when the service can accept inference requests.
@@ -13,7 +36,7 @@ curl --fail-with-body -H 'Content-Type: image/jpeg' -H 'X-Request-Id: frame-42' 
   --data-binary @frame.jpg http://localhost:8080/infer
 ```
 
-A 200 response contains the same ID in `request_id`, 133 image-space `[x, y]` pairs in pixels in `keypoints_2d`, and 133 camera-space `[x, y, z]` triples in meters in `keypoints_3d`. A missing request ID or unreadable JPEG returns 400. An oversized input returns 413, and unsupported content encoding returns 415. A 503 response includes `X-Rejection-Reason`.
+A 200 response contains the same ID in `request_id`, 133 image-space `[x, y]` pairs in pixels in `keypoints_2d`, and 133 camera-space `[x, y, z]` triples in meters in `keypoints_3d`. A missing request ID or unreadable JPEG returns 400. An oversized input returns 413, and unsupported content encoding returns 415. A body read timeout returns 408. An unusable prediction for one image returns 422 and leaves its batch peers available. An internal model error returns 500. A 503 from this inference endpoint includes `X-Rejection-Reason`.
 
 ## Configuration
 
@@ -25,7 +48,16 @@ A 200 response contains the same ID in `request_id`, 133 image-space `[x, y]` pa
 | `BATCH_SIZE`, `BATCH_WAIT_MS` | 4, 4 ms | Maximum batch size and batching delay |
 | `QUEUE_POLICY`, `QUEUE_LIMIT`, `QUEUE_TIMEOUT_MS` | `fifo`, 64, 500 ms | Queue order (`fifo` or `lifo`), maximum pending jobs and queue deadline |
 | `MAX_BODY_BYTES`, `MAX_IMAGE_PIXELS`, `MAX_RECEIVING` | 16,777,216 bytes, 16,000,000 pixels, 16 requests | Encoded size, decoded image area and simultaneous body reads |
-| `MODEL_TIMEOUT_MS`, `MODEL_ERROR_LIMIT` | 10,000 ms, 3 | After warm-up, a timed-out batch or consecutive model failures makes the service unhealthy and triggers a nonzero exit. |
+| `MODEL_TIMEOUT_MS`, `MODEL_ERROR_LIMIT` | 10,000 ms, 3 | After warm-up, a timed-out batch or consecutive CUDA or internal model failures makes the service unhealthy and triggers a nonzero exit. |
 | `GPU_MEM_LIMIT_MB` | Unset | Optional PyTorch allocator cap in MiB, further limited to 70% of free GPU memory at model initialization when set |
+| `REQUEST_DEADLINE_MS`, `RECEIVE_TIMEOUT_MS` | 10,000 ms, 10,000 ms | Budget from receipt of the request headers and maximum body upload time. |
+| `STARTUP_TIMEOUT_MS` | 90,000 ms | Maximum time for model load and warm-up before a nonzero exit |
+| `LOG_PROFILE` | `verbose` | Structured summary every 10 seconds with the three slowest requests. `normal` emits a summary every 30 seconds. Stage times are batch wall times on the host. GPU statistics are sampled when NVML is available. |
+| `PIPELINE_PREFETCH` | 0 | Prepare accepted JPEGs for the next batch on CPU while the GPU processes the current batch. Batch output order and request IDs are preserved. |
+| `DET_FASTPATH`, `POSE_DECODE_FAST` | 0, 0 | Optional FP32 person selection and batched pose decoding. Validate coordinates before enabling either. |
+
+Both budgets match the ten-second client limit so a slow upload can still succeed. Queue residence is separately limited to 500 ms after admission. An idle worker accepts requests with time remaining. While the worker is busy, admission compares the remaining budget with p95 of up to 32 successful batches from the last 60 seconds, capped at the model watchdog. When forming a batch, the worker checks queued requests again using the time left after waiting. A request admitted to an idle worker bypasses the estimate only in the first batch selected after admission. If a newer request overtakes it under LIFO, its next batch rechecks the remaining budget. The probe allowed after three consecutive predictive rejections also bypasses the estimate. Both still require a positive remaining budget. A dispatched batch runs to completion under the model watchdog.
+
+The defaults of 16 MiB and 16 million pixels cover the observed maximum of 1,955,272 bytes and 409,600 pixels in the COCO 2017 training and validation images.
 
 The CloudFormation template deploys an internal load balancer and a GPU-backed ECS service. It sets the batch size to 4, the batch wait to 12 ms, and the pending queue limit to 8. The image mapping supplies the registry address. [Deployment template](exam/template.yaml) · [Image mapping](exam/images.json)
