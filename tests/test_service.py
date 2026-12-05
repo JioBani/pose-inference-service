@@ -1,0 +1,344 @@
+import asyncio
+import io
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import cv2
+import numpy as np
+from admission import Admission, Busy, Receivers
+from aiohttp.test_utils import TestClient, TestServer
+from app import application
+from batching import Batcher
+from engine import RealBackend
+from metrics import Metrics
+from pose_decode import InvalidPrediction, ModelError, pose_row
+from preprocess import decode
+
+
+def jpeg(value=1):
+    return cv2.imencode(".jpg", np.full((12, 12, 3), value, np.uint8))[1].tobytes()
+
+
+class QueueTests(unittest.IsolatedAsyncioTestCase):
+    async def test_fifo_and_lifo_overflow(self):
+        for policy, reason in (("fifo", "queue_full"), ("lifo", "evicted")):
+            queue = Admission(2, 1, policy)
+            first, second = [queue.admit(body) for body in (b"a", b"b")]
+            if policy == "fifo":
+                with self.assertRaises(Busy) as failure:
+                    queue.admit(b"c")
+                expected = [b"a", b"b"]
+            else:
+                queue.admit(b"c")
+                with self.assertRaises(Busy) as failure:
+                    await first
+                expected = [b"c", b"b"]
+            self.assertEqual(failure.exception.reason, reason)
+            selected = await Batcher(None, queue, 2, 0, Metrics()).next_batch()
+            self.assertEqual([job.body for job in selected.values()], expected)
+            for reply in selected:
+                reply.cancel()
+
+    async def test_partial_batch_and_expiry(self):
+        queue = Admission(2, 0.03, "fifo")
+        reply = queue.admit(b"x")
+        self.assertEqual(
+            list(await Batcher(None, queue, 2, 0.005, Metrics()).next_batch()), [reply]
+        )
+        reply.cancel()
+        pending = queue.admit(b"x")
+        with self.assertRaisesRegex(Busy, "deadline"):
+            await pending
+        self.assertFalse(queue.pending)
+
+    def test_receiving_slot_released_on_error(self):
+        receivers = Receivers(1)
+        with self.assertRaisesRegex(Busy, "receiving_full"), receivers.slot(), receivers.slot():
+            pass
+        self.assertEqual(receivers.active, 0)
+
+
+class CodecTests(unittest.TestCase):
+    def test_missing_eoi_matches_file_decoder(self):
+        raw = cv2.imencode(
+            ".jpg", np.random.default_rng(123).integers(0, 256, (37, 61, 3), dtype=np.uint8)
+        )[1].tobytes()
+        with tempfile.TemporaryDirectory() as path:
+            target = Path(path) / "frame.jpg"
+            for body in (raw, raw[:-2]):
+                target.write_bytes(body)
+                np.testing.assert_array_equal(decode(body), cv2.imread(str(target)))
+
+
+class CpuModel:
+    class cuda:
+        OutOfMemoryError = MemoryError
+
+    def __init__(self, precision):
+        pass
+
+    def predict(self, images):
+        rows = []
+        for image in images:
+            mark = int(image[0, 0, 0])
+            if mark == 42:
+                rows.append(InvalidPrediction("nonfinite coordinate"))
+                continue
+            rows.append({"keypoints_2d": [[mark, 1]] * 133, "keypoints_3d": [[mark, 1, 2]] * 133})
+        return rows
+
+
+class HttpTests(unittest.IsolatedAsyncioTestCase):
+    async def client(self, **env):
+        settings = {"BACKEND": "fake", "BATCH_WAIT_MS": "2", "FAKE_BATCH_MS": "1", **env}
+        context = patch.dict(os.environ, settings)
+        context.start()
+        self.addCleanup(context.stop)
+        client = TestClient(TestServer(application(io.StringIO())))
+        await client.start_server()
+        self.addAsyncCleanup(client.close)
+        for _ in range(100):
+            if (await client.get("/health")).status == 200:
+                return client
+            await asyncio.sleep(0.005)
+        self.fail("warm-up did not finish")
+
+    async def send(self, client, body, rid="sample"):
+        return await client.post("/infer", data=body, headers={"X-Request-Id": rid})
+
+    async def test_slow_upload_starts_queue_deadline_after_read(self):
+        client = await self.client(QUEUE_TIMEOUT_MS="500")
+
+        async def slow():
+            body = jpeg()
+            yield body[:12]
+            await asyncio.sleep(0.65)
+            yield body[12:]
+
+        self.assertEqual((await self.send(client, slow())).status, 200)
+
+    async def test_upload_timeout_releases_receiver(self):
+        client = await self.client(RECEIVE_TIMEOUT_MS="30", MAX_RECEIVING="1")
+
+        async def slow():
+            yield b"x"
+            await asyncio.sleep(0.12)
+            yield b"y"
+
+        self.assertEqual((await self.send(client, slow())).status, 408)
+        self.assertEqual((await self.send(client, jpeg())).status, 200)
+
+    async def test_idle_worker_recovers_after_slow_sample(self):
+        client = await self.client(REQUEST_DEADLINE_MS="50", FAKE_BATCH_MS="100")
+        batcher = next(
+            r.handler.__self__.batcher for r in client.app.router.routes() if r.method == "POST"
+        )
+        self.assertEqual((await self.send(client, jpeg())).status, 200)
+        self.assertGreater(batcher.durations[-1][1], 0.05)
+        batcher.engine.delay = 0
+        self.assertEqual((await self.send(client, jpeg())).status, 200)
+        self.assertEqual(len(batcher.durations), 2)
+        self.assertLess(batcher.durations[-1][1], 0.05)
+
+    async def test_queued_request_rechecks_budget_before_inference(self):
+        client = await self.client(REQUEST_DEADLINE_MS="135", FAKE_BATCH_MS="90", BATCH_SIZE="1")
+        batcher = next(
+            r.handler.__self__.batcher for r in client.app.router.routes() if r.method == "POST"
+        )
+        self.assertEqual((await self.send(client, jpeg())).status, 200)
+        front = asyncio.create_task(self.send(client, jpeg(), "front"))
+        while not batcher.active:
+            await asyncio.sleep(0.001)
+        queued = asyncio.create_task(self.send(client, jpeg(), "queued"))
+        while not batcher.queue.pending and not queued.done():
+            await asyncio.sleep(0.001)
+        self.assertTrue(batcher.queue.pending)
+        self.assertEqual((await front).status, 200)
+        reply = await queued
+        self.assertEqual((reply.status, reply.headers["X-Rejection-Reason"]), (503, "deadline"))
+        self.assertEqual(len(batcher.durations), 2)
+
+    async def test_lifo_direct_exemption_expires_after_overtake(self):
+        class TimedEngine:
+            async def predict(self, bodies):
+                await asyncio.sleep(0.09)
+                return [dict(ok=True) for body in bodies]
+
+        batcher = Batcher(TimedEngine(), Admission(2, 1, "lifo"), 1, 0, Metrics())
+        worker = asyncio.create_task(batcher.run())
+        try:
+            await asyncio.sleep(0)
+            now = time.monotonic()
+            short = asyncio.create_task(batcher.submit(b"first", request_deadline=now + 0.135))
+            long = asyncio.create_task(batcher.submit(b"second", request_deadline=now + 0.5))
+            self.assertEqual(await long, {"ok": True})
+            with self.assertRaisesRegex(Busy, "deadline"):
+                await short
+            self.assertEqual(len(batcher.durations), 1)
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    async def test_predictive_rejections_expire_and_probe(self):
+        queue = Admission(4, 1, "fifo")
+        b = Batcher(None, queue, 1, 0, Metrics(), model_timeout=0.3)
+        b.state = "ready"
+        b.active = True
+        now = time.monotonic()
+        b.durations.extend([(now - 61, 2.0), (now, 0.9)])
+        self.assertEqual(b.estimate(now), 0.3)
+        self.assertEqual(len(b.durations), 1)
+        for _ in range(3):
+            with self.assertRaisesRegex(Busy, "deadline"):
+                await b.submit(b"x", request_deadline=now + 0.1)
+        probe = asyncio.create_task(b.submit(b"x", request_deadline=now + 0.1))
+        await asyncio.sleep(0)
+        for reply in queue.take(1, estimate=0.3):
+            reply.set_result("probed")
+        self.assertEqual(await probe, "probed")
+        self.assertEqual(b.estimate(now + 60), 0)
+
+    async def test_mixed_batch_retains_ids_and_matches_answers(self):
+        with patch("pose_core.PoseCore", CpuModel):
+            client = await self.client(
+                BACKEND="real", BATCH_SIZE="4", BATCH_WAIT_MS="20", MODEL_ERROR_LIMIT="1"
+            )
+            for _ in range(3):
+                replies = await asyncio.gather(
+                    *(self.send(client, jpeg(i), str(i)) for i in (3, 42, 9, 17))
+                )
+                for i, reply in zip((3, 42, 9, 17), replies):
+                    if i == 42:
+                        self.assertEqual(
+                            (reply.status, reply.headers["X-Rejection-Reason"]),
+                            (422, "invalid_prediction"),
+                        )
+                    else:
+                        self.assertEqual(reply.status, 200)
+                        self.assertEqual(
+                            await reply.json(),
+                            {
+                                "request_id": str(i),
+                                "keypoints_2d": [[i, 1]] * 133,
+                                "keypoints_3d": [[i, 1, 2]] * 133,
+                            },
+                        )
+                self.assertEqual((await client.get("/health")).status, 200)
+
+    async def test_internal_batch_error_counted_once_without_retry(self):
+        engine = RealBackend(1, "fp32", error_limit=2)
+        self.addCleanup(engine.close)
+        engine.core = CpuModel("fp32")
+        with patch.object(
+            engine.core, "predict", side_effect=ValueError("Pose batch size mismatch")
+        ) as predict:
+            for count in (1, 2):
+                rows = await engine.predict([jpeg(), jpeg()])
+                self.assertTrue(all(isinstance(row, ModelError) for row in rows))
+                self.assertEqual(predict.call_count, count)
+                self.assertEqual(engine.fatal_model_error, count == 2)
+
+    async def test_malformed_output_row_leaves_peers_valid(self):
+        valid = SimpleNamespace(
+            pred_instances=SimpleNamespace(
+                transformed_keypoints=np.ones((133, 2)), keypoints=np.ones((133, 3))
+            )
+        )
+        missing = SimpleNamespace(pred_instances=SimpleNamespace())
+        invalid = SimpleNamespace(
+            pred_instances=SimpleNamespace(
+                transformed_keypoints=np.full((133, 2), np.nan), keypoints=np.ones((133, 3))
+            )
+        )
+        self.assertIsInstance(pose_row(valid), dict)
+        self.assertIsInstance(pose_row(missing), ModelError)
+        self.assertIsInstance(pose_row(invalid), InvalidPrediction)
+        with patch("pose_core.PoseCore", CpuModel):
+            client = await self.client(BACKEND="real", BATCH_SIZE="3", BATCH_WAIT_MS="25")
+            with patch.object(
+                CpuModel,
+                "predict",
+                return_value=[pose_row(valid), pose_row(missing), pose_row(invalid)],
+            ) as predict:
+                replies = await asyncio.gather(
+                    *(self.send(client, jpeg(), str(i)) for i in range(3))
+                )
+                self.assertEqual([r.status for r in replies], [200, 500, 422])
+                self.assertEqual(predict.call_count, 1)
+
+    async def test_all_input_error_counters(self):
+        client = await self.client(MAX_BODY_BYTES="1024")
+        routes = next(r.handler.__self__ for r in client.app.router.routes() if r.method == "POST")
+        self.assertEqual((await self.send(client, b"x")).status, 400)
+        self.assertEqual((await self.send(client, b"x" * 1025)).status, 413)
+        self.assertEqual(
+            (
+                await client.post(
+                    "/infer", data=b"x", headers={"X-Request-Id": "x", "Content-Encoding": "gzip"}
+                )
+            ).status,
+            415,
+        )
+        self.assertEqual((await client.post("/infer", data=b"x")).status, 400)
+        summary = routes.metrics.summary(0)
+        self.assertEqual(summary["http_status"], {"400": 2, "413": 1, "415": 1})
+        self.assertEqual(sum(summary["rejected_all_by_reason"].values()), 4)
+
+
+class LoggingTests(unittest.TestCase):
+    def test_rate_profiles_and_native_dump(self):
+        sink = io.StringIO()
+        metrics = Metrics("verbose", stream=sink)
+        for _ in range(12):
+            metrics.event("starting")
+        metrics.native.observe("stderr", "CUDA runtime warning 12")
+        metrics.native.observe("stderr", "CUDA runtime warning 15")
+        metrics.event("fail_stop", native=metrics.native.snapshot(recent=True))
+        lines = [json.loads(line) for line in sink.getvalue().splitlines()]
+        self.assertEqual(len(lines), 5)
+        self.assertTrue(all("target" in line for line in lines))
+        native = lines[-1]["native"]
+        self.assertEqual(native["counts"], {"stderr.cuda": 2})
+        self.assertEqual(native["first"]["stderr.cuda"], "CUDA runtime warning 12")
+        self.assertEqual(len(native["recent"]), 2)
+        for i in range(5):
+            metrics.finished(str(i), 200, {"start": time.monotonic() - i})
+        self.assertEqual([r["request_id"] for r in metrics.summary(0)["slowest"]], ["4", "3", "2"])
+        self.assertNotIn("slowest", Metrics("normal").summary(0))
+
+
+class StartupTests(unittest.TestCase):
+    def run_app(self, **settings):
+        return subprocess.run(
+            [sys.executable, "-B", str(Path(__file__).resolve().parents[1] / "server/app.py")],
+            env={**os.environ, "BACKEND": "fake", "HOST": "127.0.0.1", **settings},
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+
+    def test_invalid_config_exits_two_with_one_line(self):
+        proc = self.run_app(LOG_PROFILE="typo")
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(len((proc.stdout + proc.stderr).splitlines()), 1)
+        self.assertEqual(json.loads(proc.stdout)["event"], "config_error")
+
+    def test_bind_error_preserved_without_ready_after_drain(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            proc = self.run_app(PORT=str(listener.getsockname()[1]), STARTUP_MS="100")
+        self.assertEqual(proc.returncode, 1)
+        logs = [json.loads(line) for line in proc.stdout.splitlines()]
+        self.assertEqual(logs[-1]["event"], "bind_error")
+        self.assertIn("address already in use", logs[-1]["cause"].lower())
+        self.assertNotIn("ready", [row["event"] for row in logs])
