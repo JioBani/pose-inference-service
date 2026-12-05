@@ -40,6 +40,7 @@ COPY --from=packages /opt/service /opt/service
 COPY --from=project /project/ /opt/mmpose/projects/rtmpose3d/
 ADD --link --chmod=0444 --checksum=sha256:cc79b9ae0970f7f597e2aa5f81663129f3aa24e5612549b4f1a383da7fff825d https://download.openmmlab.com/mmdetection/v3.0/rtmdet/rtmdet_x_8xb32-300e_coco/rtmdet_x_8xb32-300e_coco_20220715_230555-cc79b9ae.pth /models/
 ADD --link --chmod=0444 --checksum=sha256:b0a0eab7ca501e2c88028fe1cfd78b50c7130e220d39541da7f669e5de25e6ca https://download.openmmlab.com/mmpose/v1/wholebody_3d_keypoint/rtmw3d/rtmw3d-x_8xb64_cocktail14-384x288-b0a0eab7_20240626.pth /models/
+RUN chmod 0755 /models
 COPY app.py backend.py pose_core.py scheduler.py ./
 USER 10001:10001
 EXPOSE 8080
