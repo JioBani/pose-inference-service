@@ -13,10 +13,18 @@ Parameters:
   ImageInference: {Type: String}
   EcsGpuAmiId: {Type: "AWS::EC2::Image::Id"}
   MinTasks: {Type: Number, Default: 4, AllowedValues: [1, 2, 3, 4]}
-  BatchSize: {Type: String, Default: "2", AllowedValues: ["1", "2", "4"]}
+  BatchSize:
+    Type: String
+    Default: "2"
+    AllowedValues: ["1", "2", "4"]
+    Description: For batches of four, set BatchSize to 4 and QueueLimit to at least 4 in the same deployment.
   BatchWaitMs: {Type: String, Default: "0", AllowedValues: ["0", "4", "12"]}
   QueuePolicy: {Type: String, Default: lifo, AllowedValues: [fifo, lifo]}
-  QueueLimit: {Type: String, Default: "2", AllowedValues: ["1", "2", "4", "8", "16", "64"]}
+  QueueLimit:
+    Type: String
+    Default: "2"
+    AllowedValues: ["1", "2", "4", "8", "16", "64"]
+    Description: Maximum queued requests. Choose at least BatchSize. The recommended value for BatchSize 4 is 4.
   LogProfile: {Type: String, Default: verbose, AllowedValues: [verbose, normal]}
   DetFastpath: {Type: String, Default: "1", AllowedValues: ["0", "1"]}
   PoseDecodeFast: {Type: String, Default: "1", AllowedValues: ["0", "1"]}
