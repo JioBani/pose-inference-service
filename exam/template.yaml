@@ -13,6 +13,10 @@ Parameters:
   ImageInference: {Type: String}
   EcsGpuAmiId: {Type: "AWS::EC2::Image::Id"}
   MinTasks: {Type: Number, Default: 2, AllowedValues: [1, 2]}
+  BatchSize: {Type: String, Default: "2", AllowedValues: ["1", "2", "4"]}
+  BatchWaitMs: {Type: String, Default: "0", AllowedValues: ["0", "4", "12"]}
+  QueuePolicy: {Type: String, Default: lifo, AllowedValues: [fifo, lifo]}
+  QueueLimit: {Type: String, Default: "2", AllowedValues: ["1", "2", "4", "8", "16", "64"]}
   LogProfile: {Type: String, Default: verbose, AllowedValues: [verbose, normal]}
   DetFastpath: {Type: String, Default: "1", AllowedValues: ["0", "1"]}
   PoseDecodeFast: {Type: String, Default: "1", AllowedValues: ["0", "1"]}
@@ -130,9 +134,10 @@ Resources:
         - Name: inference
           Image: !Ref ImageInference
           Environment:
-            - {Name: BATCH_SIZE, Value: "4"}
-            - {Name: BATCH_WAIT_MS, Value: "12"}
-            - {Name: QUEUE_LIMIT, Value: "8"}
+            - {Name: BATCH_SIZE, Value: !Ref BatchSize}
+            - {Name: BATCH_WAIT_MS, Value: !Ref BatchWaitMs}
+            - {Name: QUEUE_POLICY, Value: !Ref QueuePolicy}
+            - {Name: QUEUE_LIMIT, Value: !Ref QueueLimit}
             - {Name: LOG_PROFILE, Value: !Ref LogProfile}
             - {Name: DET_FASTPATH, Value: !Ref DetFastpath}
             - {Name: POSE_DECODE_FAST, Value: !Ref PoseDecodeFast}
