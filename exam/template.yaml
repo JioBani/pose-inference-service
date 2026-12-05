@@ -14,6 +14,9 @@ Parameters:
   EcsGpuAmiId: {Type: "AWS::EC2::Image::Id"}
   MinTasks: {Type: Number, Default: 2, AllowedValues: [1, 2]}
   LogProfile: {Type: String, Default: verbose, AllowedValues: [verbose, normal]}
+  DetFastpath: {Type: String, Default: "1", AllowedValues: ["0", "1"]}
+  PoseDecodeFast: {Type: String, Default: "1", AllowedValues: ["0", "1"]}
+  PipelinePrefetch: {Type: String, Default: "1", AllowedValues: ["0", "1"]}
   MaxTasks: {Type: Number, Default: 8, AllowedValues: [2, 4, 6, 8]}
   RequestsPerMinutePerTarget: {Type: Number, Default: 90, MinValue: 1}
 
@@ -131,6 +134,9 @@ Resources:
             - {Name: BATCH_WAIT_MS, Value: "12"}
             - {Name: QUEUE_LIMIT, Value: "8"}
             - {Name: LOG_PROFILE, Value: !Ref LogProfile}
+            - {Name: DET_FASTPATH, Value: !Ref DetFastpath}
+            - {Name: POSE_DECODE_FAST, Value: !Ref PoseDecodeFast}
+            - {Name: PIPELINE_PREFETCH, Value: !Ref PipelinePrefetch}
           Essential: true
           User: "10001"
           ReadonlyRootFilesystem: true
