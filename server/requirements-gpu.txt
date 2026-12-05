@@ -50,3 +50,4 @@ yapf==0.43.0 --hash=sha256:224faffbc39c428cb095818cf6ef5511fdab6f7430a10783fdfb2
 torch @ https://download.pytorch.org/whl/cu121/torch-2.1.2%2Bcu121-cp310-cp310-linux_x86_64.whl --hash=sha256:b2184b7729ef3b9b10065c074a37c1e603fd99f91e38376e25cb7ed6e1d54696
 torchvision @ https://download.pytorch.org/whl/cu121/torchvision-0.16.2%2Bcu121-cp310-cp310-linux_x86_64.whl --hash=sha256:baa7970c6b5437312e5dd0bd0f2571a20b786c3e285bafd6ed3e4f62a5c3c76e
 mmcv @ https://download.openmmlab.com/mmcv/dist/cu121/torch2.1.0/mmcv-2.1.0-cp310-cp310-manylinux1_x86_64.whl --hash=sha256:a95a64e12fa88c568d4384e6d5f42230e9e407e2b052f0b8da2ef859dc079b53
+nvidia-ml-py==12.560.30 --hash=sha256:fea371c94d63e38a611c17bbb85fe400e9c8ddb9e8684a9cd0e47786a4bc3c73
