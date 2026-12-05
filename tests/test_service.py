@@ -10,7 +10,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import app
 import cv2
@@ -151,22 +151,47 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(batcher.durations[-1][1], 0.05)
 
     async def test_queued_request_rechecks_budget_before_inference(self):
-        client = await self.client(REQUEST_DEADLINE_MS="135", FAKE_BATCH_MS="90", BATCH_SIZE="1")
+        client = await self.client(REQUEST_DEADLINE_MS="135", BATCH_SIZE="1")
         batcher = next(
             r.handler.__self__.batcher for r in client.app.router.routes() if r.method == "POST"
         )
-        self.assertEqual((await self.send(client, jpeg())).status, 200)
-        front = asyncio.create_task(self.send(client, jpeg(), "front"))
-        while not batcher.active:
-            await asyncio.sleep(0.001)
-        queued = asyncio.create_task(self.send(client, jpeg(), "queued"))
-        while not batcher.queue.pending and not queued.done():
-            await asyncio.sleep(0.001)
-        self.assertTrue(batcher.queue.pending)
-        self.assertEqual((await front).status, 200)
-        reply = await queued
-        self.assertEqual((reply.status, reply.headers["X-Rejection-Reason"]), (503, "deadline"))
-        self.assertEqual(len(batcher.durations), 2)
+        loop = asyncio.get_running_loop()
+        clock = Mock(return_value=loop.time())
+        entered, release = asyncio.Event(), asyncio.Event()
+        batcher.durations.append((clock(), 0.090))
+
+        async def predict(bodies):
+            entered.set()
+            await release.wait()
+            return [{"ok": True} for _ in bodies]
+
+        with (
+            patch.object(loop, "time", clock),
+            patch("http_routes.monotonic", clock),
+            patch("batching.monotonic", clock),
+            patch.object(batcher.engine, "predict", side_effect=predict) as engine,
+        ):
+            front = asyncio.create_task(self.send(client, jpeg(), "front"))
+            await entered.wait()
+            batcher.queue.changed.clear()
+            queued = asyncio.create_task(self.send(client, jpeg(), "queued"))
+            admitted = asyncio.create_task(batcher.queue.changed.wait())
+            try:
+                await asyncio.wait((admitted, queued), return_when=asyncio.FIRST_COMPLETED)
+                self.assertFalse(queued.done(), "queued request should pass initial admission")
+                (job,) = batcher.queue.pending.values()
+                self.assertAlmostEqual(job.request_deadline - clock(), 0.135)
+                # The front batch consumes 90 ms only after the second request enters the queue.
+                clock.return_value += 0.090
+                self.assertAlmostEqual(job.request_deadline - clock(), 0.045)
+            finally:
+                admitted.cancel()
+                release.set()
+                first, reply = await asyncio.gather(front, queued)
+            self.assertEqual(first.status, 200)
+            self.assertEqual(reply.status, 503)
+            self.assertEqual(reply.headers.get("X-Rejection-Reason"), "deadline")
+            engine.assert_awaited_once()
 
     async def test_lifo_direct_exemption_expires_after_overtake(self):
         class TimedEngine:
@@ -265,13 +290,19 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(pose_row(invalid), InvalidPrediction)
         with patch("pose_core.PoseCore", CpuModel):
             client = await self.client(BACKEND="real", BATCH_SIZE="3", BATCH_WAIT_MS="25")
-            with patch.object(
-                CpuModel,
-                "predict",
-                return_value=[pose_row(valid), pose_row(missing), pose_row(invalid)],
-            ) as predict:
+            loop = asyncio.get_running_loop()
+            outputs = [pose_row(valid), pose_row(missing), pose_row(invalid)]
+            # Keep the collection window open until the three HTTP uploads finish.
+            with (
+                patch.object(loop, "time", return_value=loop.time()),
+                patch.object(
+                    CpuModel,
+                    "predict",
+                    side_effect=lambda images: [outputs[int(image[0, 0, 0])] for image in images],
+                ) as predict,
+            ):
                 replies = await asyncio.gather(
-                    *(self.send(client, jpeg(), str(i)) for i in range(3))
+                    *(self.send(client, jpeg(i), str(i)) for i in range(3))
                 )
                 self.assertEqual([r.status for r in replies], [200, 500, 422])
                 self.assertEqual(predict.call_count, 1)
