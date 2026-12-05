@@ -12,7 +12,7 @@ Parameters:
   InstanceProfileArn: {Type: String}
   ImageInference: {Type: String}
   EcsGpuAmiId: {Type: "AWS::EC2::Image::Id"}
-  MinTasks: {Type: Number, Default: 2, AllowedValues: [1, 2]}
+  MinTasks: {Type: Number, Default: 4, AllowedValues: [1, 2, 3, 4]}
   BatchSize: {Type: String, Default: "2", AllowedValues: ["1", "2", "4"]}
   BatchWaitMs: {Type: String, Default: "0", AllowedValues: ["0", "4", "12"]}
   QueuePolicy: {Type: String, Default: lifo, AllowedValues: [fifo, lifo]}
@@ -21,7 +21,7 @@ Parameters:
   DetFastpath: {Type: String, Default: "1", AllowedValues: ["0", "1"]}
   PoseDecodeFast: {Type: String, Default: "1", AllowedValues: ["0", "1"]}
   PipelinePrefetch: {Type: String, Default: "1", AllowedValues: ["0", "1"]}
-  MaxTasks: {Type: Number, Default: 8, AllowedValues: [2, 4, 6, 8]}
+  MaxTasks: {Type: Number, Default: 8, AllowedValues: [4, 6, 8]}
   RequestsPerMinutePerTarget: {Type: Number, Default: 90, MinValue: 1}
 
 Resources:
@@ -93,7 +93,7 @@ Resources:
     Type: AWS::AutoScaling::AutoScalingGroup
     Properties:
       AutoScalingGroupName: !Sub "exam-r${RunId}-gpu"
-      MinSize: "0"
+      MinSize: !Ref MinTasks
       MaxSize: !Ref MaxTasks
       VPCZoneIdentifier: !Ref SubnetIds
       LaunchTemplate:
@@ -114,7 +114,7 @@ Resources:
       Cluster: !Ref Cluster
       CapacityProviders: [!Ref HostCapacity]
       DefaultCapacityProviderStrategy:
-        - {CapacityProvider: !Ref HostCapacity, Weight: 1}
+        - {CapacityProvider: !Ref HostCapacity, Base: !Ref MinTasks, Weight: 1}
 
   Logs:
     Type: AWS::Logs::LogGroup
@@ -210,7 +210,7 @@ Resources:
       DesiredCount: !Ref MinTasks
       HealthCheckGracePeriodSeconds: 120
       CapacityProviderStrategy:
-        - {CapacityProvider: !Ref HostCapacity, Weight: 1}
+        - {CapacityProvider: !Ref HostCapacity, Base: !Ref MinTasks, Weight: 1}
       DeploymentConfiguration:
         MinimumHealthyPercent: 100
         MaximumPercent: 200
