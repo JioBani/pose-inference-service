@@ -13,6 +13,7 @@ Parameters:
   ImageInference: {Type: String}
   EcsGpuAmiId: {Type: "AWS::EC2::Image::Id"}
   MinTasks: {Type: Number, Default: 2, AllowedValues: [1, 2]}
+  LogProfile: {Type: String, Default: verbose, AllowedValues: [verbose, normal]}
   MaxTasks: {Type: Number, Default: 8, AllowedValues: [2, 4, 6, 8]}
   RequestsPerMinutePerTarget: {Type: Number, Default: 90, MinValue: 1}
 
@@ -129,6 +130,7 @@ Resources:
             - {Name: BATCH_SIZE, Value: "4"}
             - {Name: BATCH_WAIT_MS, Value: "12"}
             - {Name: QUEUE_LIMIT, Value: "8"}
+            - {Name: LOG_PROFILE, Value: !Ref LogProfile}
           Essential: true
           User: "10001"
           ReadonlyRootFilesystem: true
