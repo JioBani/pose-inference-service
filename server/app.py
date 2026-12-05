@@ -37,7 +37,7 @@ def application():
                               setting("FAKE_BATCH_MS", 10, 0) / 1000)
     else:
         raise ValueError("BACKEND")
-    scheduler = Scheduler(backend, setting("BATCH_SIZE", 8, 1),
+    scheduler = Scheduler(backend, setting("BATCH_SIZE", 4, 1),
                           setting("BATCH_WAIT_MS", 4, 0) / 1000,
                           setting("QUEUE_LIMIT", 64, 1),
                           setting("QUEUE_TIMEOUT_MS", 500, 1) / 1000, policy)
