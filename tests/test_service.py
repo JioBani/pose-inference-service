@@ -152,6 +152,7 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
             yield b"y"
 
         self.assertEqual((await self.send(client, slow())).status, 408)
+        self.assertEqual(client.app[app.METRICS].timeouts["receive"], 1)
         self.assertEqual((await self.send(client, jpeg())).status, 200)
 
     async def test_idle_worker_recovers_after_slow_sample(self):
@@ -528,6 +529,8 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
 
         async def at_boundary(response, request):
             with patch("http_routes.monotonic", return_value=response.deadline):
+                response.headers["X-Detector-Precision"] = "fp32"
+                response.headers["X-Inference-Batch"] = "13"
                 return await prepare(response, request)
 
         with patch.object(PredictionResponse, "prepare", at_boundary):
@@ -536,6 +539,10 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
             (response.status, response.headers["X-Rejection-Reason"]), (503, "deadline")
         )
         self.assertEqual(await response.read(), b"")
+        self.assertNotIn("X-Detector-Precision", response.headers)
+        self.assertNotIn("X-Inference-Batch", response.headers)
+        self.assertNotEqual(response.headers.get("Content-Type"), "application/json")
+        self.assertEqual(client.app[app.METRICS].timeouts["response_prepare"], 1)
 
     async def test_internal_batch_error_counted_once_without_retry(self):
         engine = RealBackend(1, "fp32", error_limit=2)
@@ -583,6 +590,32 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual([r.status for r in replies], [200, 500, 422])
                 self.assertEqual(predict.call_count, 1)
+                metrics = client.app[app.METRICS]
+                self.assertEqual((metrics.errors, metrics.last_error), (1, "ModelError"))
+
+    async def test_cancelled_receiver_releases_slot_and_is_counted(self):
+        from aiohttp.test_utils import make_mocked_request
+        from http_routes import Routes
+
+        cfg = SimpleNamespace(receiving=1, body_bytes=4096, request_deadline=10, receive_timeout=5)
+        metrics = Metrics(stream=io.StringIO())
+        routes = Routes(cfg, SimpleNamespace(ready=True), metrics)
+        reading = asyncio.Event()
+
+        async def block(request):
+            reading.set()
+            await asyncio.Future()
+
+        request = make_mocked_request("POST", "/infer", headers={"X-Request-Id": "cancel"})
+        with patch.object(routes, "read_body", block):
+            task = asyncio.create_task(routes.infer(request))
+            await reading.wait()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual(routes.receivers.active, 0)
+        self.assertEqual(metrics.summary(0)["cancelled"], 1)
+        self.assertEqual(metrics.summary(0)["cancelled"], 0)
 
     async def test_all_input_error_counters(self):
         client = await self.client(MAX_BODY_BYTES="1024")

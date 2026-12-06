@@ -30,8 +30,11 @@ class Metrics:
         self.latencies: list[float] = []
         self.rejected: Counter[str] = Counter()
         self.sizes: list[int] = []
+        self.cancelled = 0
+        self.fp32_b4_seconds = []
         self.errors = 0
         self.last_error: str | None = None
+        self.calibration = None
         self.control = None
         self.transition_logs = set()
         self.transition_order = asyncio.Lock()
@@ -106,6 +109,15 @@ class Metrics:
             backend=self.backend,
             end_unix=time.time(),
             received=self.received,
+            cancelled=self.cancelled,
+            fp32_b4_samples=len(self.calibration.samples) if self.calibration else 0,
+            fp32_b4_ready=bool(self.calibration and self.calibration.ready),
+            fp32_capacity_rps=self.calibration.capacity if self.calibration else 0.0,
+            fp32_b4=dict(
+                batches=len(self.fp32_b4_seconds),
+                images=4 * len(self.fp32_b4_seconds),
+                inference_s=sum(self.fp32_b4_seconds),
+            ),
             success=len(self.latencies),
             rejected=sum(self.rejected.values()),
             rejected_by_reason={r: self.rejected[r] for r in reasons},
@@ -144,6 +156,7 @@ class Metrics:
         if self.profile == "verbose":
             row["slowest"] = self.slow.copy()
         for samples in (
+            self.fp32_b4_seconds,
             self.waits,
             self.loop_lags,
             self.stages,
@@ -154,7 +167,7 @@ class Metrics:
             self.http_errors,
         ):
             samples.clear()
-        self.received = self.errors = 0
+        self.received = self.cancelled = self.errors = 0
         self.last_error = None
         self.latencies.clear()
         self.rejected.clear()

@@ -60,11 +60,13 @@ A 200 response contains the same ID in `request_id`, 133 image-space `[x, y]` pa
 | `DET_FASTPATH`, `POSE_DECODE_FAST` | 1, 1 (reference FP32) | Optional FP32 person selection and batched pose decoding. Validate coordinates before enabling either. |
 | `OVERLOAD_DET_FP16` | 0 | If selected for deployment, the template enables this with `1`. Otherwise the code remains present and disabled. Requires `PRECISION=fp32`. |
 | `FORCE_DET_PRECISION` | Unset | Testing only. Force `fp32` or `fp16` for the detector backbone and neck on HTTP inference batches. The pose model stays FP32. |
-| `DET_FP16_WINDOW_S`, `DET_FP16_QUIET_S` | 5, 10 seconds | Ingress measurement and sustained eviction window for entry, and eviction-free window for recovery. |
-| `DET_FP16_ENTER_RATIO`, `DET_FP16_EXIT_RATIO` | 1.25, 0.9 | Multipliers of the measured FP32 processing rate for entry and recovery. |
+| `DET_FP16_WINDOW_S` | 5 seconds | Window for mean ingress and sustained LIFO eviction. |
+| `DET_FP16_ENTER_RATIO`, `DET_FP16_EXIT_RATIO` | 1.10, 0.95 | Multipliers of the measured FP32 processing rate for entry and recovery. |
 | `DET_FP16_MIN_FP32_S`, `DET_FP16_MIN_FP16_S` | 5, 15 seconds | Minimum time in each mode before automatic switching. |
 
-Automatic mode samples completed one-second intervals. It enters FP16 when every interval in the ingress window contains a LIFO eviction and the mean ingress rate reaches the entry threshold. It returns to FP32 after the quiet window or when mean ingress falls below the exit threshold, subject to minimum residence time. The capacity estimate divides completed predictions by active processing time over the last 32 successful FP32 batches and freezes during FP16.
+The lightweight CPU environment skips the two detector model tests if their dependencies are absent. Run the full suite in the production image with zero skips.
+
+Automatic mode samples completed one-second intervals. It enters FP16 when every interval in the ingress window contains a LIFO eviction and the mean ingress rate reaches the entry threshold. It returns to FP32 when mean ingress falls below the exit threshold, subject to minimum residence time. The capacity estimate uses 32 successful four-image FP32 batches. It divides 128 images by the sum of model call times, excluding JPEG decoding and retries. Automatic entry waits for all 32 samples and requires LIFO.
 
 The two modes share weights. Only the detector backbone and neck run under autocast. FP16 rounding can change the selected person box and final keypoints. The head, person selection, pose model and coordinate conversion use FP32. An FP16 exception or nonfinite result permanently disables FP16 for the lifetime of the worker, including forced mode. The affected batch retries in FP32 within the existing request and model deadlines. The service emits a rate-limited `detector_precision` event for each transition.
 

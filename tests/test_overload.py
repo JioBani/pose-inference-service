@@ -5,6 +5,7 @@ import os
 import unittest
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
+from importlib.util import find_spec
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -21,9 +22,10 @@ from test_service import CpuModel, jpeg
 class ControlTests(unittest.TestCase):
     def setUp(self):
         self.now = 100
-        self.policy = DetectorPolicy(True, "", 5, 10, 1.25, 0.9, 5, 15)
+        self.policy = DetectorPolicy(True, "", 5, 1.10, 0.95, 5, 15)
         self.c = DetectorControl(self.policy, lambda: self.now)
-        self.c.completed_fp32(4, 0.4)
+        for _ in range(32):
+            self.c.completed_fp32(4, 0.4)
 
     def traffic(self, rps, evicted):
         for _ in range(rps):
@@ -43,22 +45,31 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(self.traffic(25, True), "overload")
         self.assertTrue(self.c.half)
         self.c.completed_fp32(100, 0.01)
-        self.assertEqual(self.c.capacity, 10)
+        self.assertAlmostEqual(self.c.capacity, 10)
 
-    def test_minimum_stay_quiet_and_idle_gaps(self):
+    def test_calibration_and_transition_boundaries(self):
+        self.c = DetectorControl(self.policy, lambda: self.now)
+        for _ in range(31):
+            self.c.completed_fp32(4, 0.02)
+        self.c.completed_fp32(1, 1)
+        for _ in range(8):
+            self.assertIsNone(self.traffic(230, True))
+        self.c.completed_fp32(4, 0.02)
+        # Reset traffic history before the 1.035C cell.
+        self.now += 6
+        for _ in range(10):
+            self.assertIsNone(self.traffic(207, True))
         for _ in range(5):
-            self.traffic(15, True)
+            self.traffic(230, True)
         self.assertTrue(self.c.half)
-        for _ in range(14):
-            self.assertIsNone(self.traffic(15, False))
-        self.assertEqual(self.traffic(15, False), "no_evictions")
-        for _ in range(4):
-            self.assertIsNone(self.traffic(15, True))
-        self.assertEqual(self.traffic(15, True), "overload")
-        self.now += 60
-        self.assertEqual(self.c.select(), "no_evictions")
-        self.c.completed_fp32(2, 0.6)
-        self.assertAlmostEqual(self.c.capacity, 6)
+        for _ in range(20):
+            self.assertIsNone(self.traffic(220, False))
+        for _ in range(5):
+            self.traffic(191, False)
+        self.assertTrue(self.c.half)
+        for _ in range(5):
+            self.traffic(189, False)
+        self.assertFalse(self.c.half)
 
     def test_low_rate_exit_while_evictions_continue(self):
         for _ in range(15):
@@ -86,6 +97,13 @@ class ControlTests(unittest.TestCase):
 
         self.assertEqual(asyncio.run(run("fifo")), 0)
         self.assertEqual(asyncio.run(run("lifo")), 1)
+
+    def test_auto_requires_lifo(self):
+        from app import application
+
+        with patch.dict(os.environ, {"QUEUE_POLICY": "fifo", "OVERLOAD_DET_FP16": "1"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "requires QUEUE_POLICY=lifo"):
+                application()
 
     def test_force_and_sticky_precedence(self):
         self.c = DetectorControl(
@@ -223,6 +241,44 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
                     if fault == "cache_error":
                         self.assertIn("empty_cache:RuntimeError", transitions[-1]["reason"])
 
+    async def test_capacity_samples_exclude_splits_and_partial_batches(self):
+        class Split(CpuModel):
+            cuda = SimpleNamespace(OutOfMemoryError=MemoryError, empty_cache=lambda: None)
+            split = False
+
+            def predict(self, images):
+                if self.split and len(images) == 4:
+                    raise MemoryError("split test")
+                return super().predict(images)
+
+        engine = RealBackend(1, "fp32")
+        self.addCleanup(engine.close)
+        engine.core = Split("fp32")
+        samples = []
+        engine.on_fp32_sample = samples.append
+        bodies = [jpeg(17)] * 4
+        for group in (bodies[:1], bodies):
+            await engine.predict(group)
+        engine.core.split = True
+        rows = await engine.predict(bodies)
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(len(samples), 1)
+        self.assertGreater(samples[0], 0)
+        metrics = Metrics()
+        self.addCleanup(metrics.close)
+        metrics.calibration = DetectorControl(DetectorPolicy.from_env())
+        for _ in range(32):
+            metrics.fp32_b4_seconds.append(samples[0])
+            metrics.calibration.completed_fp32(4, samples[0])
+        measured = metrics.summary(0)
+        self.assertEqual(measured["fp32_b4"]["images"], 128)
+        self.assertTrue(measured["fp32_b4_ready"])
+        self.assertEqual(measured["fp32_b4_samples"], 32)
+        self.assertAlmostEqual(
+            measured["fp32_capacity_rps"], 128 / measured["fp32_b4"]["inference_s"]
+        )
+        self.assertEqual(metrics.summary(0)["fp32_b4"]["batches"], 0)
+
     async def test_split_retry_response_headers(self):
         class Split(CpuModel):
             cuda = SimpleNamespace(OutOfMemoryError=MemoryError, empty_cache=Mock())
@@ -272,7 +328,8 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
                 )
 
             await check("fp32")
-            engine.control.completed_fp32(1, 10)
+            for _ in range(32):
+                engine.control.completed_fp32(4, 10)
             for _ in range(5):
                 for _ in range(5):
                     engine.control.observe()
@@ -347,7 +404,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
                 engine.core.cuda = SimpleNamespace(OutOfMemoryError=MemoryError, empty_cache=Mock())
                 engine.core.adaptive_half = False
                 engine.control = DetectorControl(
-                    DetectorPolicy(False, "fp16", 5, 10, 1.25, 0.9, 5, 15)
+                    DetectorPolicy(False, "fp16", 5, 1.10, 0.95, 5, 15)
                 )
                 engine.on_transition = Mock()
                 engine.decode_batch = AsyncMock(
@@ -390,7 +447,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         engine.core.predict = Mock(
             side_effect=[ValueError("half failure"), RuntimeError("CUDA device error")]
         )
-        engine.control = DetectorControl(DetectorPolicy(False, "fp16", 5, 10, 1.25, 0.9, 5, 15))
+        engine.control = DetectorControl(DetectorPolicy(False, "fp16", 5, 1.10, 0.95, 5, 15))
         engine.on_transition = Mock()
         engine.decode_batch = AsyncMock(return_value=[np.zeros((1, 1, 3))])
         (failure,) = await engine.predict([b"x"])
@@ -404,7 +461,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         engine.prefetch = False
         engine.core = CpuModel("fp32")
         engine.core.predict = Mock(side_effect=[ValueError("half error"), [{"ok": 2}]])
-        engine.control = DetectorControl(DetectorPolicy(False, "fp16", 5, 10, 1.25, 0.9, 5, 15))
+        engine.control = DetectorControl(DetectorPolicy(False, "fp16", 5, 1.10, 0.95, 5, 15))
         engine.on_transition = Mock()
         images = [np.array([[[1]]]), np.array([[[2]]])]
         engine.decode_batch = AsyncMock(return_value=images)
@@ -441,6 +498,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(events[-1]["sticky"])
 
+    @unittest.skipUnless(find_spec("torch"), "requires torch")
     def test_fast_head_receives_fp32_levels_outside_autocast(self):
         import torch
 
@@ -477,6 +535,9 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(FloatingPointError):
                 forward(torch.tensor([float("inf")]))
 
+    @unittest.skipUnless(
+        find_spec("torch") and find_spec("mmengine"), "requires torch and mmengine"
+    )
     def test_reference_fastpath_consumes_half_features_as_fp32(self):
         import torch
         from config import ModelOptions

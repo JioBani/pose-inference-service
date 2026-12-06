@@ -92,7 +92,7 @@ def service_predict(predict, images, cuda, budget: RetryBudget | None = None, in
             for pos in positions:
                 remaining = budget.deadlines[indices[pos]] - now
                 if remaining <= 0 or remaining < estimate:
-                    finish(pos, Busy("deadline"))
+                    finish(pos, Busy("deadline", "retry"))
                 else:
                     eligible.append(pos)
             positions = eligible

@@ -7,9 +7,10 @@ from dataclasses import dataclass
 
 
 class Busy(Exception):
-    def __init__(self, reason: str):
+    def __init__(self, reason: str, stage: str = "queue"):
         super().__init__(reason)
         self.reason = reason
+        self.stage = stage
 
 
 @dataclass(frozen=True)
