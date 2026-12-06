@@ -31,34 +31,8 @@ class Metrics:
         self.rejected: Counter[str] = Counter()
         self.sizes: list[int] = []
         self.cancelled = 0
-        self.fp32_b4_seconds = []
         self.errors = 0
         self.last_error: str | None = None
-        self.calibration = None
-        self.control = None
-        self.transition_logs = set()
-        self.transition_order = asyncio.Lock()
-
-    def detector_transition(self, mode, reason, sticky, capacity, batch_id):
-        changed = time.time()
-        signal = self.control.signal(self.control.changed) if self.control else {}
-
-        async def emit():
-            async with self.transition_order:
-                await self.event(
-                    "detector_precision",
-                    unix_s=changed,
-                    mode=mode,
-                    reason=reason,
-                    sticky=sticky,
-                    batch_id=batch_id,
-                    fp32_capacity_rps=capacity,
-                    **signal,
-                )
-
-        task = asyncio.create_task(emit())
-        self.transition_logs.add(task)
-        task.add_done_callback(self.transition_logs.discard)
 
     async def event(self, event: str, **fields) -> None:
         # All emitters share one rolling window, including shutdown and startup errors.
@@ -110,14 +84,6 @@ class Metrics:
             end_unix=time.time(),
             received=self.received,
             cancelled=self.cancelled,
-            fp32_b4_samples=len(self.calibration.samples) if self.calibration else 0,
-            fp32_b4_ready=bool(self.calibration and self.calibration.ready),
-            fp32_capacity_rps=self.calibration.capacity if self.calibration else 0.0,
-            fp32_b4=dict(
-                batches=len(self.fp32_b4_seconds),
-                images=4 * len(self.fp32_b4_seconds),
-                inference_s=sum(self.fp32_b4_seconds),
-            ),
             success=len(self.latencies),
             rejected=sum(self.rejected.values()),
             rejected_by_reason={r: self.rejected[r] for r in reasons},
@@ -156,7 +122,6 @@ class Metrics:
         if self.profile == "verbose":
             row["slowest"] = self.slow.copy()
         for samples in (
-            self.fp32_b4_seconds,
             self.waits,
             self.loop_lags,
             self.stages,

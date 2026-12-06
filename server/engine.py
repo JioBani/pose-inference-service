@@ -5,7 +5,7 @@ from time import monotonic
 from typing import Protocol
 
 import numpy as np
-from admission import Busy, retry_budget
+from admission import retry_budget
 from config import flag
 from pose_decode import (
     DeviceError,
@@ -21,29 +21,6 @@ from timing import active_stage
 
 class FatalInferenceError(RuntimeError):
     pass
-
-
-class DetectorPrediction(dict):
-    def __init__(self, row: dict, precision: str, batch_id: int):
-        super().__init__(row)
-        self.precision = precision
-        self.batch_id = batch_id
-
-
-def try_half(core, images):
-    core.adaptive_half = True
-    try:
-        rows = core.predict(images)
-        if len(rows) != len(images):
-            raise ModelError("FP16 batch size mismatch")
-        for row in rows:
-            if isinstance(row, Exception):
-                raise row
-            if not all(np.isfinite(row[key]).all() for key in ("keypoints_2d", "keypoints_3d")):
-                raise FloatingPointError("nonfinite prediction")
-        return rows
-    finally:
-        core.adaptive_half = False
 
 
 class Engine(Protocol):
@@ -101,10 +78,6 @@ class RealBackend(ImageBackend):
         self.timeout = timeout
         self.consecutive_errors = 0
         self.failure_cause = None
-        self.control = None
-        self.on_transition = None
-        self.batch_id = 0
-        self.on_fp32_sample = None
 
     def load(self):
         from pose_core import PoseCore
@@ -136,23 +109,10 @@ class RealBackend(ImageBackend):
         return asyncio.get_running_loop().run_in_executor(self.pool, prepare_one)
 
     async def predict(self, bodies: list) -> list:
-        control = self.control
-        self.batch_id += 1
-        if control:
-            reason = control.select()
-            if reason:
-                self.on_transition(
-                    "fp16" if control.half else "fp32",
-                    reason,
-                    False,
-                    control.capacity,
-                    self.batch_id,
-                )
         try:
-            rows = await asyncio.wait_for(self._predict(bodies), self.timeout)
+            return await asyncio.wait_for(self._predict(bodies), self.timeout)
         except asyncio.TimeoutError as exc:
             raise FatalInferenceError("inference timeout") from exc
-        return rows
 
     async def _predict(self, bodies: list) -> list:
         from pose_core import service_predict
@@ -168,73 +128,13 @@ class RealBackend(ImageBackend):
         if not valid:
             self.record_batch(images, images)
             return images
-        half_attempt = self.control and self.control.half
-        if half_attempt:
-            half_start = monotonic()
-            loop = asyncio.get_running_loop()
-            try:
-                predictions = await loop.run_in_executor(
-                    self.worker, copy_context().run, try_half, self.core, [images[i] for i in valid]
-                )
-            except Exception as exc:
-                reason = type(exc).__name__
-                oom = isinstance(exc, self.core.cuda.OutOfMemoryError)
-                self.control.disable()
-            else:
-                for index, row in zip(valid, predictions, strict=True):
-                    images[index] = DetectorPrediction(row, "fp16", self.batch_id)
-                self.record_batch(images, images)
-                return images
-            if oom:
-                # The failed attempt's traceback has released its tensors before cleanup.
-                try:
-                    await loop.run_in_executor(self.worker, self.core.cuda.empty_cache)
-                except Exception as exc:
-                    reason += f"/empty_cache:{type(exc).__name__}"
-            self.on_transition("fp32", reason, True, self.control.capacity, self.batch_id)
-            budget = retry_budget.get()
-            if budget:
-                now = monotonic()
-                estimate = max(budget.estimate, now - half_start)
-                eligible = []
-                for i in valid:
-                    remaining = budget.deadlines[i] - now
-                    if remaining <= 0 or remaining < estimate:
-                        images[i] = Busy("deadline", "retry")
-                        budget.publish(i, images[i])
-                    else:
-                        eligible.append(i)
-                valid = eligible
-                if not valid:
-                    self.record_batch(images, images)
-                    return images
         device_cause = None
-        precision = "fp32" if self.precision == "fp32" else "fp16"
-        batch_id = self.batch_id
-
-        sample_seconds = None
-
-        def predict(group):
-            nonlocal sample_seconds
-            measure = (
-                not half_attempt and self.precision == "fp32" and len(group) == len(bodies) == 4
-            )
-            started = monotonic() if measure else 0
-            result = self.core.predict(group)
-            if measure and len(result) == 4 and all(isinstance(row, dict) for row in result):
-                sample_seconds = monotonic() - started
-            # Split retries may publish a successful row before the full batch returns.
-            return [
-                DetectorPrediction(row, precision, batch_id) if isinstance(row, dict) else row
-                for row in result
-            ]
-
         try:
             predictions = await asyncio.get_running_loop().run_in_executor(
                 self.worker,
                 copy_context().run,
                 service_predict,
-                predict,
+                self.core.predict,
                 [images[i] for i in valid],
                 self.core.cuda,
                 retry_budget.get(),
@@ -247,11 +147,6 @@ class RealBackend(ImageBackend):
             else:
                 failure = ModelError(error_location(exc))
             predictions = [failure] * len(valid)
-        if sample_seconds is not None:
-            if self.control:
-                self.control.completed_fp32(4, sample_seconds)
-            if self.on_fp32_sample:
-                self.on_fp32_sample(sample_seconds)
         rows = images.copy()
         for index, prediction in zip(valid, predictions, strict=True):
             rows[index] = prediction

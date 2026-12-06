@@ -529,8 +529,6 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
 
         async def at_boundary(response, request):
             with patch("http_routes.monotonic", return_value=response.deadline):
-                response.headers["X-Detector-Precision"] = "fp32"
-                response.headers["X-Inference-Batch"] = "13"
                 return await prepare(response, request)
 
         with patch.object(PredictionResponse, "prepare", at_boundary):
@@ -539,8 +537,6 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
             (response.status, response.headers["X-Rejection-Reason"]), (503, "deadline")
         )
         self.assertEqual(await response.read(), b"")
-        self.assertNotIn("X-Detector-Precision", response.headers)
-        self.assertNotIn("X-Inference-Batch", response.headers)
         self.assertNotEqual(response.headers.get("Content-Type"), "application/json")
         self.assertEqual(client.app[app.METRICS].timeouts["response_prepare"], 1)
 

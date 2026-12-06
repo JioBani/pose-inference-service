@@ -67,7 +67,6 @@ class Admission:
         self.newest = policy == "lifo"
         self.pending: OrderedDict[asyncio.Future, Job] = OrderedDict()
         self.changed = asyncio.Event()
-        self.on_evict = None
 
     def reject(self, future: asyncio.Future, reason: str) -> None:
         job = self.pending.pop(future, None)
@@ -88,8 +87,6 @@ class Admission:
             if not self.newest:
                 raise Busy("queue_full")
             self.reject(next(iter(self.pending)), "evicted")
-            if self.on_evict is not None:
-                self.on_evict()
         loop = asyncio.get_running_loop()
         arrival = loop.time()
         if (

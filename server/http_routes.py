@@ -6,7 +6,6 @@ from admission import Busy, Receivers
 from aiohttp import web
 from batching import Batcher
 from config import Config
-from engine import DetectorPrediction
 from metrics import Metrics
 from pose_decode import InvalidPrediction, ModelError
 from preprocess import Oversize
@@ -23,9 +22,6 @@ class PredictionResponse(web.Response):
         self.deadline = deadline
         self.span = span
         self.metrics = metrics
-        if isinstance(prediction, DetectorPrediction):
-            self.headers["X-Detector-Precision"] = prediction.precision
-            self.headers["X-Inference-Batch"] = str(prediction.batch_id)
 
     async def prepare(self, request):
         if not self.prepared:
@@ -33,8 +29,7 @@ class PredictionResponse(web.Response):
             if monotonic() >= self.deadline:
                 self.set_status(503)
                 self.body = b""
-                for header in ("Content-Type", "X-Detector-Precision", "X-Inference-Batch"):
-                    self.headers.pop(header, None)
+                self.headers.pop("Content-Type", None)
                 self.headers["X-Rejection-Reason"] = "deadline"
                 self.metrics.rejected["deadline"] += 1
                 self.metrics.timeouts["response_prepare"] += 1
@@ -102,8 +97,6 @@ class Routes:
         span = {"start": start}
         rid = request.headers.get("X-Request-Id")
         self.metrics.received += 1
-        if self.metrics.control is not None:
-            self.metrics.control.observe()
         if not rid:
             self.metrics.http_errors["missing_request_id"] += 1
             self.metrics.finished("", 400, span)

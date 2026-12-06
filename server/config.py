@@ -54,7 +54,7 @@ class Config:
             backend=choice("ENGINE", "real", ("real", "mock"))
             if "ENGINE" in os.environ
             else choice("BACKEND", "real", ("real", "fake")),
-            precision=choice("PRECISION", "fp32", ("fp32", "det_fp16", "fp16")),
+            precision=choice("PRECISION", "fp32", ("fp32",)),
             threads=integer("CPU_THREADS", 4),
             batch=integer("BATCH_SIZE", 4),
             window=integer("BATCH_WAIT_MS", 0, 0) / 1000,
@@ -88,7 +88,7 @@ class ModelOptions:
     sync_reduce: bool
 
     @classmethod
-    def from_env(cls, precision: str = "fp32") -> "ModelOptions":
+    def from_env(cls) -> "ModelOptions":
         layout = os.getenv("CHANNELS_LAST", "off").lower()
         if layout not in ("off", "det", "pose", "both"):
             raise ValueError("CHANNELS_LAST")
@@ -96,9 +96,9 @@ class ModelOptions:
             layout,
             flag(
                 "DET_FASTPATH",
-                precision == "fp32" and not flag("SYNC_REDUCE") and "DET_CONFIG" not in os.environ,
+                not flag("SYNC_REDUCE") and "DET_CONFIG" not in os.environ,
             ),
             flag("DET_FASTPATH_COMPARE"),
-            flag("POSE_DECODE_FAST", precision == "fp32"),
+            flag("POSE_DECODE_FAST", True),
             flag("SYNC_REDUCE"),
         )

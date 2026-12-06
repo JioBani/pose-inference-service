@@ -12,10 +12,8 @@ from admission import Busy, RetryBudget
 from config import ModelOptions, flag
 from detector import (
     batch_boxes,
-    check_finite,
     cpu_detector_postprocess,
     fast_detector,
-    feature_precision,
     person_box,
     selected_box,
 )
@@ -51,7 +49,7 @@ __all__ = [
     "main",
 ]
 
-PRECISIONS = ("fp32", "det_fp16", "fp16")
+PRECISIONS = ("fp32",)
 
 
 def service_predict(predict, images, cuda, budget: RetryBudget | None = None, indices=None):
@@ -178,7 +176,7 @@ class PoseCore:
         from mmengine.dataset import Compose
         from mmpose.apis import init_model
 
-        options = ModelOptions.from_env(precision)
+        options = ModelOptions.from_env()
         det_config = Path(mmdet.__file__).parent / ".mim/configs/rtmdet/rtmdet_x_8xb32-300e_coco.py"
         pose_config = "/opt/mmpose/projects/rtmpose3d/configs/rtmw3d-x_8xb32_cocktail14-384x288.py"
         self.detector = init_detector(
@@ -192,14 +190,6 @@ class PoseCore:
         transforms[0].type = "mmdet.LoadImageFromNDArray"
         self.det_transform = Compose(transforms)
         self.sync_reduce = options.sync_reduce
-        self.adaptive_half = False
-        switchable = flag("OVERLOAD_DET_FP16") or os.getenv("FORCE_DET_PRECISION") == "fp16"
-        if switchable or precision != "fp32":
-            self.detector.extract_feat = feature_precision(
-                self.detector.extract_feat,
-                lambda: precision != "fp32" or self.adaptive_half,
-                lambda: self.adaptive_half,
-            )
         self.pose = init_model(
             os.getenv("POSE_CONFIG", pose_config),
             os.getenv(
@@ -209,45 +199,22 @@ class PoseCore:
             cfg_options={"model.test_cfg.flip_test": False, "model.backbone.init_cfg": None},
         )
         self.pose_transform = Compose(self.pose.cfg.test_dataloader.dataset.pipeline)
-        self.pose_amp = precision == "fp16"
-        self.configure(
-            options, precision, os.getenv("DET_CONFIG", str(det_config)) == str(det_config)
-        )
-        if switchable:
-            head = self.detector.bbox_head
-            predict_by_feat = head.predict_by_feat
+        self.configure(options, os.getenv("DET_CONFIG", str(det_config)) == str(det_config))
 
-            def guarded_head(scores, distances, **kwargs):
-                if self.adaptive_half:
-                    check_finite((*scores, *distances))
-                return predict_by_feat(scores, distances, **kwargs)
-
-            head.predict_by_feat = guarded_head
-            decode_pose = self.pose.head.decode
-
-            def guarded_decode(outputs):
-                if self.adaptive_half:
-                    check_finite(outputs)
-                return decode_pose(outputs)
-
-            self.pose.head.decode = guarded_decode
-
-    def configure(self, options: ModelOptions, precision: str, reference_detector: bool) -> None:
+    def configure(self, options: ModelOptions, reference_detector: bool) -> None:
         self.fastpath_audit: list[dict] = []
         if options.det_fastpath:
-            if self.sync_reduce or precision == "fp16" or not reference_detector:
+            if self.sync_reduce or not reference_detector:
                 raise ValueError("DET_FASTPATH requires a reference detector with FP32 head")
             head = self.detector.bbox_head
             head.predict_by_feat = fast_detector(head, options.compare_boxes, self.fastpath_audit)
         if self.sync_reduce:
-            if precision != "fp32" or not reference_detector:
+            if not reference_detector:
                 raise ValueError("SYNC_REDUCE requires the reference FP32 detector")
             head = self.detector.bbox_head
             head.predict_by_feat = cpu_detector_postprocess(head.predict_by_feat)
             self.pose.head.decode = batch_decode(self.pose.head.decode)
         if options.fast_decode:
-            if precision == "fp16":
-                raise ValueError("POSE_DECODE_FAST requires FP32 pose inference")
             self.pose.head.decode = fast_pose_decode(self.pose.head.decoder)
         if options.layout in {"det", "both"}:
             use_channels_last(self.detector)
@@ -291,8 +258,7 @@ class PoseCore:
                     batch.append(self.pose_transform(sample))
                 inputs = pseudo_collate(batch)
             with stage(timings, "pose_test_step_including_data_preprocessor"):
-                with torch.autocast("cuda", enabled=self.pose_amp):
-                    poses = self.pose.test_step(inputs)
+                poses = self.pose.test_step(inputs)
             with stage(timings, "postprocess"):
                 if len(poses) != len(images):
                     raise ValueError("Pose batch size mismatch")

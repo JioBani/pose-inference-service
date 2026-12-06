@@ -31,8 +31,6 @@ The CPU suite sends JPEGs over HTTP and checks IDs, coordinates, admission limit
 
 `POST /infer` accepts raw JPEG bytes and requires an `X-Request-Id` header.
 
-Successful real-model responses report the detector precision used for that row in `X-Detector-Precision` (`fp16` or `fp32`). The process-local `X-Inference-Batch` matches `batch_id` in precision transition logs. A successful FP32 retry reports `fp32`.
-
 ```sh
 curl --fail-with-body -H 'Content-Type: image/jpeg' -H 'X-Request-Id: frame-42' \
   --data-binary @frame.jpg http://localhost:8080/infer
@@ -45,7 +43,7 @@ A 200 response contains the same ID in `request_id`, 133 image-space `[x, y]` pa
 | Environment variable | GPU image default | Effect |
 |---|---|---|
 | `HOST`, `PORT` | `0.0.0.0`, `8080` | HTTP listen address and port |
-| `BACKEND`, `PRECISION` | `real`, `fp32` | The GPU backend supports `fp32`, `det_fp16` and `fp16`. Selecting `BACKEND=fake` explicitly produces synthetic responses and a startup warning. |
+| `BACKEND`, `PRECISION` | `real`, `fp32` | The GPU backend runs both models in FP32. Selecting `BACKEND=fake` explicitly produces synthetic responses and a startup warning. |
 | `ENGINE` | Unset | Leave unset to use `BACKEND`. An explicit `ENGINE=real` takes precedence. `ENGINE=mock` requires a separate test extension and exits with configuration error 2 in this image. |
 | `CUDNN_BENCHMARK`, `CHANNELS_LAST` | `0`, `off` | Set the first to `1` for cuDNN convolution autotuning. Set the second to `det`, `pose` or `both` for channels-last model weights and inputs. Either option can change keypoint values. |
 | `BATCH_SIZE`, `BATCH_WAIT_MS` | 4, 0 ms | Maximum batch size and batching delay |
@@ -58,17 +56,8 @@ A 200 response contains the same ID in `request_id`, 133 image-space `[x, y]` pa
 | `LOG_PROFILE` | `verbose` | Structured summary every 10 seconds with the three slowest requests. `normal` emits a summary every 30 seconds. Stage times are batch wall times on the host. GPU statistics are sampled when NVML is available. |
 | `PIPELINE_PREFETCH` | 0 | Prepare accepted JPEGs for the next batch on CPU while the GPU processes the current batch. Batch output order and request IDs are preserved. |
 | `DET_FASTPATH`, `POSE_DECODE_FAST` | 1, 1 (reference FP32) | Optional FP32 person selection and batched pose decoding. Validate coordinates before enabling either. |
-| `OVERLOAD_DET_FP16` | 0 | If selected for deployment, the template enables this with `1`. Otherwise the code remains present and disabled. Requires `PRECISION=fp32`. |
-| `FORCE_DET_PRECISION` | Unset | Testing only. Force `fp32` or `fp16` for the detector backbone and neck on HTTP inference batches. The pose model stays FP32. |
-| `DET_FP16_WINDOW_S` | 5 seconds | Window for mean ingress and sustained LIFO eviction. |
-| `DET_FP16_ENTER_RATIO`, `DET_FP16_EXIT_RATIO` | 1.10, 0.95 | Multipliers of the measured FP32 processing rate for entry and recovery. |
-| `DET_FP16_MIN_FP32_S`, `DET_FP16_MIN_FP16_S` | 5, 15 seconds | Minimum time in each mode before automatic switching. |
 
-The lightweight CPU environment skips the two detector model tests if their dependencies are absent. Run the full suite in the production image with zero skips.
-
-Automatic mode samples completed one-second intervals. It enters FP16 when every interval in the ingress window contains a LIFO eviction and the mean ingress rate reaches the entry threshold. It returns to FP32 when mean ingress falls below the exit threshold, subject to minimum residence time. The capacity estimate uses 32 successful four-image FP32 batches. It divides 128 images by the sum of model call times, excluding JPEG decoding and retries. Automatic entry waits for all 32 samples and requires LIFO.
-
-The two modes share weights. Only the detector backbone and neck run under autocast. FP16 rounding can change the selected person box and final keypoints. The head, person selection, pose model and coordinate conversion use FP32. An FP16 exception or nonfinite result permanently disables FP16 for the lifetime of the worker, including forced mode. The affected batch retries in FP32 within the existing request and model deadlines. The service emits a rate-limited `detector_precision` event for each transition.
+The lightweight CPU environment skips the detector model test if its dependencies are absent. Run the full suite in the production image with zero skips.
 
 Both budgets match the ten-second client limit so a slow upload can still succeed. Queue residence is separately limited to 500 ms after admission. An idle worker accepts requests with time remaining. While the worker is busy, admission compares the remaining budget with p95 of up to 32 successful batches from the last 60 seconds, capped at the model watchdog. When forming a batch, the worker checks queued requests again using the time left after waiting. A request admitted to an idle worker bypasses the estimate only in the first batch selected after admission. If a newer request overtakes it under LIFO, its next batch rechecks the remaining budget. The probe allowed after three consecutive predictive rejections also bypasses the estimate. Both still require a positive remaining budget. A dispatched batch runs under its own model watchdog. The request budget is at most ten seconds. At expiry the handler returns 503 with reason `deadline`. It checks the time again after serializing a successful prediction.
 
@@ -86,7 +75,7 @@ The internal ALB uses `round_robin` across eight ECS tasks. At stack creation th
 
 The template defaults to `BatchProfile=b4q4` (maximum batch size 4 and queue limit 4), `QueuePolicy=lifo` and `BatchWaitMs=0`. Selecting `b2q2` sets both the batch and queue limit to 2.
 
-The task sets `BACKEND=real` and `PRECISION=fp32`. The template leaves `OVERLOAD_DET_FP16` unset, so automatic switching defaults to off. Input limits are `MAX_IMAGE_PIXELS=108000000`, `MAX_BODY_BYTES=67108864` (64 MiB) and `MAX_RECEIVING=16`. The healthy-target alarm checks whether the minimum healthy target count falls below eight for two consecutive 60-second periods.
+The task sets `BACKEND=real` and `PRECISION=fp32`. Input limits are `MAX_IMAGE_PIXELS=108000000`, `MAX_BODY_BYTES=67108864` (64 MiB) and `MAX_RECEIVING=16`. The healthy-target alarm checks whether the minimum healthy target count falls below eight for two consecutive 60-second periods.
 
 Before deployment, replace the pending entry in `exam/images.json` with the verified public image reference. Check the public manifest digest and the referenced config digest against the build record.
 
