@@ -12,23 +12,6 @@ Parameters:
   InstanceProfileArn: {Type: String}
   ImageInference: {Type: String}
   EcsGpuAmiId: {Type: "AWS::EC2::Image::Id"}
-  BatchProfile:
-    Type: String
-    Default: b4q4
-    AllowedValues: [b2q2, b4q4]
-    Description: Select the maximum batch size and matching queue capacity together.
-  BatchWaitMs: {Type: String, Default: "0", AllowedValues: ["0", "4", "12"]}
-  QueuePolicy: {Type: String, Default: lifo, AllowedValues: [fifo, lifo]}
-  LogProfile: {Type: String, Default: verbose, AllowedValues: [verbose, normal]}
-  DetFastpath: {Type: String, Default: "1", AllowedValues: ["0", "1"]}
-  PoseDecodeFast: {Type: String, Default: "1", AllowedValues: ["0", "1"]}
-  PipelinePrefetch: {Type: String, Default: "0", AllowedValues: ["0", "1"]}
-
-Mappings:
-  BatchProfiles:
-    b2q2: {Size: "2"}
-    b4q4: {Size: "4"}
-
 Resources:
   AlbSg:
     Type: AWS::EC2::SecurityGroup
@@ -70,8 +53,6 @@ Resources:
     Type: AWS::ECS::Cluster
     Properties:
       ClusterName: !Sub "exam-r${RunId}-cluster"
-      ClusterSettings:
-        - {Name: containerInsights, Value: enabled}
   HostTemplate:
     Type: AWS::EC2::LaunchTemplate
     Properties:
@@ -128,14 +109,14 @@ Resources:
             - {Name: MAX_IMAGE_PIXELS, Value: "108000000"}
             - {Name: MAX_BODY_BYTES, Value: "67108864"}
             - {Name: MAX_RECEIVING, Value: "16"}
-            - {Name: BATCH_SIZE, Value: !FindInMap [BatchProfiles, !Ref BatchProfile, Size]}
-            - {Name: BATCH_WAIT_MS, Value: !Ref BatchWaitMs}
-            - {Name: QUEUE_POLICY, Value: !Ref QueuePolicy}
-            - {Name: QUEUE_LIMIT, Value: !FindInMap [BatchProfiles, !Ref BatchProfile, Size]}
-            - {Name: LOG_PROFILE, Value: !Ref LogProfile}
-            - {Name: DET_FASTPATH, Value: !Ref DetFastpath}
-            - {Name: POSE_DECODE_FAST, Value: !Ref PoseDecodeFast}
-            - {Name: PIPELINE_PREFETCH, Value: !Ref PipelinePrefetch}
+            - {Name: BATCH_SIZE, Value: "4"}
+            - {Name: BATCH_WAIT_MS, Value: "0"}
+            - {Name: QUEUE_POLICY, Value: "lifo"}
+            - {Name: QUEUE_LIMIT, Value: "4"}
+            - {Name: LOG_PROFILE, Value: "verbose"}
+            - {Name: DET_FASTPATH, Value: "1"}
+            - {Name: POSE_DECODE_FAST, Value: "1"}
+            - {Name: PIPELINE_PREFETCH, Value: "0"}
           Essential: true
           User: "10001:10001"
           ReadonlyRootFilesystem: true
@@ -164,7 +145,6 @@ Resources:
     Properties:
       Name: !Sub "exam-r${RunId}-alb"
       Scheme: internal
-      Type: application
       Subnets: !Ref SubnetIds
       SecurityGroups: [!Ref AlbSg]
   Targets:
@@ -176,16 +156,12 @@ Resources:
       Port: 8080
       VpcId: !Ref VpcId
       HealthCheckPath: /health
-      Matcher: {HttpCode: "200"}
       HealthCheckIntervalSeconds: 5
       HealthCheckTimeoutSeconds: 2
       HealthyThresholdCount: 2
       UnhealthyThresholdCount: 2
       TargetGroupAttributes:
-        - {Key: stickiness.enabled, Value: "false"}
-        - {Key: slow_start.duration_seconds, Value: "0"}
         - {Key: deregistration_delay.timeout_seconds, Value: "15"}
-        - {Key: load_balancing.algorithm.type, Value: round_robin}
   Listener:
     Type: AWS::ElasticLoadBalancingV2::Listener
     Properties:
@@ -206,7 +182,6 @@ Resources:
       LaunchType: EC2
       DeploymentConfiguration:
         MinimumHealthyPercent: 87
-        MaximumPercent: 200
         DeploymentCircuitBreaker: {Enable: true, Rollback: true}
       NetworkConfiguration:
         AwsvpcConfiguration:
