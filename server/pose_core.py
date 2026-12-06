@@ -5,12 +5,32 @@ import os
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from time import monotonic
 
 import numpy as np
+from admission import Busy, RetryBudget
 from config import ModelOptions, flag
-from detector import batch_boxes, cpu_detector_postprocess, fast_detector, person_box, selected_box
+from detector import (
+    batch_boxes,
+    check_finite,
+    cpu_detector_postprocess,
+    fast_detector,
+    feature_precision,
+    person_box,
+    selected_box,
+)
 from pose_cli import FileBatches
-from pose_decode import batch_decode, coordinates, fast_pose_decode, pose_row
+from pose_decode import (
+    DeviceError,
+    ModelError,
+    SingleImageOOM,
+    batch_decode,
+    coordinates,
+    device_error,
+    error_location,
+    fast_pose_decode,
+    pose_row,
+)
 from preprocess import Prepared
 from timing import active_stage
 
@@ -26,7 +46,6 @@ __all__ = [
     "coordinates",
     "fast_pose_decode",
     "FileBatches",
-    "BatchTooLarge",
     "service_predict",
     "stage",
     "main",
@@ -35,32 +54,70 @@ __all__ = [
 PRECISIONS = ("fp32", "det_fp16", "fp16")
 
 
-class BatchTooLarge(RuntimeError):
-    """A multi-image allocation still failed after one split."""
+def service_predict(predict, images, cuda, budget: RetryBudget | None = None, indices=None):
+    if not images:
+        return []
 
-
-def service_predict(predict, images, cuda):
-    # Release exception frames (and their live tensors) before empty_cache.
-    try:
-        return predict(images)
-    except cuda.OutOfMemoryError:
-        pass
-    cuda.empty_cache()
-    if len(images) == 1:
-        raise cuda.OutOfMemoryError("single-image inference exhausted CUDA memory")
-    cut = len(images) // 2
-    results = []
-    for part in (images[:cut], images[cut:]):
+    def run(group):
         try:
-            results.extend(predict(part))
-        except cuda.OutOfMemoryError:
-            pass
-        else:
-            continue
+            rows = predict(group)
+            if len(rows) != len(group):
+                raise ValueError("model batch size mismatch")
+            return rows
+        except cuda.OutOfMemoryError as exc:
+            failure = SingleImageOOM(error_location(exc)) if len(group) == 1 else None
+        # Release traceback-held tensors before the allocator is cleared.
         cuda.empty_cache()
-        if len(part) == 1:
-            raise cuda.OutOfMemoryError("single-image retry exhausted CUDA memory")
-        raise BatchTooLarge("split batch exhausted CUDA memory")
+        return [failure] if failure else None
+
+    started = monotonic()
+    rows = run(images)
+    if rows is not None:
+        return rows
+
+    indices = range(len(images)) if indices is None else indices
+    results = [None] * len(images)
+    estimate = max(budget.estimate if budget else 0, monotonic() - started)
+
+    def finish(pos, row):
+        results[pos] = row
+        if budget:
+            budget.publish(indices[pos], row)
+
+    def retry(positions):
+        nonlocal estimate
+        if budget:
+            eligible = []
+            now = monotonic()
+            for pos in positions:
+                remaining = budget.deadlines[indices[pos]] - now
+                if remaining <= 0 or remaining < estimate:
+                    finish(pos, Busy("deadline"))
+                else:
+                    eligible.append(pos)
+            positions = eligible
+        if not positions:
+            return
+        start = monotonic()
+        try:
+            rows = run([images[p] for p in positions])
+        except Exception as exc:
+            # A failed retry owns only this subgroup; its siblings have independent results.
+            kind = DeviceError if device_error(exc) else ModelError
+            rows = [kind(error_location(exc))] * len(positions)
+        estimate = max(estimate, monotonic() - start)
+        if rows is None:
+            split(positions)
+        else:
+            for pos, row in zip(positions, rows, strict=True):
+                finish(pos, row)
+
+    def split(positions):
+        cut = len(positions) // 2
+        retry(positions[:cut])
+        retry(positions[cut:])
+
+    split(range(len(images)))
     return results
 
 
@@ -135,15 +192,14 @@ class PoseCore:
         transforms[0].type = "mmdet.LoadImageFromNDArray"
         self.det_transform = Compose(transforms)
         self.sync_reduce = options.sync_reduce
-        if precision != "fp32":
-            extract = self.detector.extract_feat
-
-            def mixed_features(inputs):
-                with torch.autocast("cuda", dtype=torch.float16):
-                    features = extract(inputs)
-                return tuple(level.float() for level in features)
-
-            self.detector.extract_feat = mixed_features
+        self.adaptive_half = False
+        switchable = flag("OVERLOAD_DET_FP16") or os.getenv("FORCE_DET_PRECISION") == "fp16"
+        if switchable or precision != "fp32":
+            self.detector.extract_feat = feature_precision(
+                self.detector.extract_feat,
+                lambda: precision != "fp32" or self.adaptive_half,
+                lambda: self.adaptive_half,
+            )
         self.pose = init_model(
             os.getenv("POSE_CONFIG", pose_config),
             os.getenv(
@@ -157,12 +213,30 @@ class PoseCore:
         self.configure(
             options, precision, os.getenv("DET_CONFIG", str(det_config)) == str(det_config)
         )
+        if switchable:
+            head = self.detector.bbox_head
+            predict_by_feat = head.predict_by_feat
+
+            def guarded_head(scores, distances, **kwargs):
+                if self.adaptive_half:
+                    check_finite((*scores, *distances))
+                return predict_by_feat(scores, distances, **kwargs)
+
+            head.predict_by_feat = guarded_head
+            decode_pose = self.pose.head.decode
+
+            def guarded_decode(outputs):
+                if self.adaptive_half:
+                    check_finite(outputs)
+                return decode_pose(outputs)
+
+            self.pose.head.decode = guarded_decode
 
     def configure(self, options: ModelOptions, precision: str, reference_detector: bool) -> None:
         self.fastpath_audit: list[dict] = []
         if options.det_fastpath:
-            if self.sync_reduce or precision != "fp32" or not reference_detector:
-                raise ValueError("DET_FASTPATH requires reference FP32 with SYNC_REDUCE off")
+            if self.sync_reduce or precision == "fp16" or not reference_detector:
+                raise ValueError("DET_FASTPATH requires a reference detector with FP32 head")
             head = self.detector.bbox_head
             head.predict_by_feat = fast_detector(head, options.compare_boxes, self.fastpath_audit)
         if self.sync_reduce:
@@ -172,8 +246,8 @@ class PoseCore:
             head.predict_by_feat = cpu_detector_postprocess(head.predict_by_feat)
             self.pose.head.decode = batch_decode(self.pose.head.decode)
         if options.fast_decode:
-            if precision != "fp32":
-                raise ValueError("POSE_DECODE_FAST requires FP32")
+            if precision == "fp16":
+                raise ValueError("POSE_DECODE_FAST requires FP32 pose inference")
             self.pose.head.decode = fast_pose_decode(self.pose.head.decoder)
         if options.layout in {"det", "both"}:
             use_channels_last(self.detector)

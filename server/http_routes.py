@@ -1,15 +1,43 @@
 import asyncio
+import json
 from time import monotonic
 
 from admission import Busy, Receivers
 from aiohttp import web
 from batching import Batcher
 from config import Config
+from engine import DetectorPrediction
 from metrics import Metrics
 from pose_decode import InvalidPrediction, ModelError
 from preprocess import Oversize
 
 RECEIVE_STARTED = web.RequestKey("receive_started", float)
+
+
+class PredictionResponse(web.Response):
+    def __init__(self, rid: str, prediction: dict, deadline: float, span: dict, metrics: Metrics):
+        super().__init__(
+            text=json.dumps({"request_id": rid, **prediction}), content_type="application/json"
+        )
+        self.rid = rid
+        self.deadline = deadline
+        self.span = span
+        self.metrics = metrics
+        if isinstance(prediction, DetectorPrediction):
+            self.headers["X-Detector-Precision"] = prediction.precision
+            self.headers["X-Inference-Batch"] = str(prediction.batch_id)
+
+    async def prepare(self, request):
+        if not self.prepared:
+            # Serialization and response middleware may have consumed the remaining budget.
+            if monotonic() >= self.deadline:
+                self.set_status(503)
+                self.body = b""
+                self.headers["X-Rejection-Reason"] = "deadline"
+                self.metrics.rejected["deadline"] += 1
+                self.metrics.timeouts["request"] += 1
+            self.metrics.finished(self.rid, self.status, self.span)
+        return await super().prepare(request)
 
 
 class Routes:
@@ -66,13 +94,15 @@ class Routes:
             return web.Response(status=500, headers={"X-Rejection-Reason": "internal_model_error"})
         if prediction is None:
             return web.Response(status=400)
-        return web.json_response({"request_id": rid, **prediction})
+        return PredictionResponse(rid, prediction, deadline, span, self.metrics)
 
     async def infer(self, request: web.Request) -> web.Response:
         start = request.get(RECEIVE_STARTED, monotonic())
         span = {"start": start}
         rid = request.headers.get("X-Request-Id")
         self.metrics.received += 1
+        if self.metrics.control is not None:
+            self.metrics.control.observe()
         if not rid:
             self.metrics.http_errors["missing_request_id"] += 1
             self.metrics.finished("", 400, span)
@@ -94,7 +124,8 @@ class Routes:
             }
             if response.status in reasons:
                 self.metrics.http_errors[reasons[response.status]] += 1
-            self.metrics.finished(rid, response.status, span)
+            if not isinstance(response, PredictionResponse):
+                self.metrics.finished(rid, response.status, span)
             return response
         self.metrics.rejected[reason] += 1
         self.metrics.finished(rid, 503, span)

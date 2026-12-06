@@ -1,11 +1,12 @@
 import asyncio
 from collections import deque
-from math import ceil
+from math import ceil, isfinite
 from time import monotonic
 
-from admission import Admission, Busy
+from admission import Admission, Busy, RetryBudget, retry_budget
 from engine import Engine, FatalInferenceError
 from metrics import Metrics
+from pose_decode import DeviceError
 from timing import stages
 
 
@@ -107,6 +108,17 @@ class Batcher:
             self.state = "stopped"
             self.queue.close()
 
+    @staticmethod
+    def deliver(reply: asyncio.Future, prediction) -> None:
+        if reply.done():
+            return
+        if isinstance(prediction, DeviceError):
+            reply.set_exception(Busy("backend_error"))
+        elif isinstance(prediction, Busy):
+            reply.set_exception(prediction)
+        else:
+            reply.set_result(prediction)
+
     async def dispatch(self, jobs: dict) -> None:
         try:
             sample = {}
@@ -117,17 +129,35 @@ class Batcher:
                     job.span["queue"] = wait
             start = monotonic()
             self.active = True
+            replies = list(jobs)
+            loop = asyncio.get_running_loop()
+
+            deadlines = [job.request_deadline for job in jobs.values()]
+            timers = [
+                loop.call_at(deadline, self.deliver, reply, Busy("deadline"))
+                for reply, deadline in zip(replies, deadlines, strict=True)
+                if isfinite(deadline)
+            ]
+
+            def publish(index, prediction):
+                loop.call_soon_threadsafe(self.deliver, replies[index], prediction)
+
+            budget = retry_budget.set(RetryBudget(deadlines, self.estimate(start), publish))
             token = stages.set(sample)
             try:
                 predictions = await self.engine.predict([job.body for job in jobs.values()])
             finally:
                 self.active = False
                 stages.reset(token)
-                for key, ms in sample.items():
-                    self.metrics.stages[key].append(ms)
-                for job in jobs.values():
-                    if job.span is not None:
-                        job.span.update(sample)
+                retry_budget.reset(budget)
+                for timer in timers:
+                    timer.cancel()
+            # On timeout the executor may still own and mutate this sample.
+            for key, ms in sample.items():
+                self.metrics.stages[key].append(ms)
+            for job in jobs.values():
+                if job.span is not None:
+                    job.span.update(sample)
             if len(predictions) != len(jobs):
                 raise RuntimeError("model returned a different number of predictions")
         except Exception as exc:
@@ -145,7 +175,8 @@ class Batcher:
                 end = monotonic()
                 self.durations.append((end, end - start))
             for reply, prediction in zip(jobs, predictions, strict=True):
-                if not reply.done():
-                    reply.set_result(prediction)
+                self.deliver(reply, prediction)
             if getattr(self.engine, "fatal_model_error", False):
-                raise FatalInferenceError("consecutive internal model errors")
+                raise FatalInferenceError(
+                    "consecutive model failures"
+                ) from self.engine.failure_cause

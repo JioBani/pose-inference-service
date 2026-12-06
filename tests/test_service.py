@@ -6,6 +6,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -154,16 +155,33 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.send(client, jpeg())).status, 200)
 
     async def test_idle_worker_recovers_after_slow_sample(self):
-        client = await self.client(REQUEST_DEADLINE_MS="50", FAKE_BATCH_MS="100")
+        client = await self.client(REQUEST_DEADLINE_MS="50", BATCH_SIZE="1")
         batcher = next(
             r.handler.__self__.batcher for r in client.app.router.routes() if r.method == "POST"
         )
-        self.assertEqual((await self.send(client, jpeg())).status, 200)
-        self.assertGreater(batcher.durations[-1][1], 0.05)
-        batcher.engine.delay = 0
-        self.assertEqual((await self.send(client, jpeg())).status, 200)
-        self.assertEqual(len(batcher.durations), 2)
-        self.assertLess(batcher.durations[-1][1], 0.05)
+        loop = asyncio.get_running_loop()
+        clock = Mock(return_value=loop.time())
+        elapsed = iter((0.100, 0.001))
+
+        async def predict(bodies):
+            clock.return_value += next(elapsed)
+            return [{"ok": True} for _ in bodies]
+
+        with (
+            patch.object(loop, "time", clock),
+            patch("http_routes.monotonic", clock),
+            patch("batching.monotonic", clock),
+            patch.object(batcher.engine, "predict", side_effect=predict) as engine,
+        ):
+            response = await self.send(client, jpeg())
+            self.assertEqual(
+                (response.status, response.headers["X-Rejection-Reason"]), (503, "deadline")
+            )
+            self.assertAlmostEqual(batcher.estimate(clock()), 0.100)
+            response = await self.send(client, jpeg())
+            self.assertEqual(response.status, 200)
+            self.assertEqual(engine.await_count, 2)
+            self.assertAlmostEqual(batcher.durations[-1][1], 0.001)
 
     async def test_queued_request_rechecks_budget_before_inference(self):
         client = await self.client(REQUEST_DEADLINE_MS="135", BATCH_SIZE="1")
@@ -275,6 +293,250 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
                         )
                 self.assertEqual((await client.get("/health")).status, 200)
 
+    async def test_subgroup_failures_preserve_http_coordinates_and_health(self):
+        class Failing(CpuModel):
+            class cuda:
+                OutOfMemoryError = MemoryError
+                empty_cache = staticmethod(lambda: None)
+
+            mode = "b2"
+            batch_ids = ()
+
+            def predict(self, images):
+                marks = [int(im[0, 0, 0]) for im in images]
+                if len(marks) == 4:
+                    type(self).batch_ids = tuple(marks)
+                    raise MemoryError("split batch")
+                if not self.batch_ids:
+                    return super().predict(images)
+                *_, sibling, failing = self.batch_ids
+                if failing in marks and len(marks) == 2 and self.mode != "b2":
+                    raise MemoryError("injected")
+                if failing in marks:
+                    raise ValueError("injected row shape")
+                if marks == [sibling] and self.mode == "mixed":
+                    raise MemoryError("injected leaf")
+                return super().predict(images)
+
+        with patch("pose_core.PoseCore", Failing):
+            client = await self.client(
+                BACKEND="real",
+                BATCH_SIZE="4",
+                BATCH_WAIT_MS="1000",
+                QUEUE_TIMEOUT_MS="2000",
+                MODEL_ERROR_LIMIT="1",
+                QUEUE_POLICY="fifo",
+            )
+            for mode, request_ids, statuses in (
+                ("b2", (3, 0, 2, 1), (200, 200, 500, 500)),
+                ("b1", (1, 3, 0, 2), (200, 200, 200, 500)),
+                ("mixed", (2, 1, 3, 0), (200, 200, 503, 500)),
+            ):
+                Failing.mode = mode
+                Failing.batch_ids = ()
+                replies = await asyncio.gather(
+                    *(self.send(client, jpeg(i), str(i)) for i in request_ids)
+                )
+                self.assertCountEqual(Failing.batch_ids, request_ids)
+                expected = dict(zip(Failing.batch_ids, statuses, strict=True))
+                for i, resp in zip(request_ids, replies, strict=True):
+                    self.assertEqual(resp.status, expected[i], f"{mode}: request {i}")
+                    if resp.status == 200:
+                        self.assertEqual(
+                            await resp.json(),
+                            {
+                                "request_id": str(i),
+                                "keypoints_2d": [[i, 1]] * 133,
+                                "keypoints_3d": [[i, 1, 2]] * 133,
+                            },
+                        )
+                self.assertEqual((await client.get("/health")).status, 200)
+
+    async def test_device_failure_matrix(self):
+        from admission import RetryBudget
+        from pose_core import service_predict
+
+        # A marker in each decoded JPEG selects its outcome, independent of FIFO/LIFO order.
+        ok, oom, late, model_error, large_oom, large_error, invalid, driver = range(1, 9)
+
+        class FailingModel(CpuModel):
+            class cuda:
+                OutOfMemoryError = MemoryError
+                empty_cache = staticmethod(lambda: None)
+
+            def predict(self, images):
+                if all(im[0, 0, 0] == driver for im in images):
+                    raise RuntimeError("CUDA driver error")
+                if len(images) > 1:
+                    raise MemoryError("split fixture")
+                mark = int(images[0][0, 0, 0])
+                if mark in (oom, large_oom):
+                    raise MemoryError("fixture OOM")
+                if mark in (model_error, large_error):
+                    raise ValueError("fixture model error")
+                return super().predict(images)
+
+        def decode_size(body):
+            image = decode(body)
+            if image is not None and image[0, 0, 0] in (large_oom, large_error, driver):
+                return np.broadcast_to(image[0, 0], (4000, 6000, 3))
+            return image
+
+        def expire_marked(predict, images, cuda, budget, indices):
+            deadlines = list(budget.deadlines)
+            for i, image in zip(indices, images, strict=True):
+                if image[0, 0, 0] == late:
+                    deadlines[i] = 0
+            return service_predict(
+                predict,
+                images,
+                cuda,
+                RetryBudget(deadlines, budget.estimate, budget.publish),
+                indices,
+            )
+
+        async def finished(batcher):
+            while batcher.active:
+                await asyncio.sleep(0.001)
+
+        status_by_mark = {
+            ok: 200,
+            oom: 503,
+            late: 503,
+            model_error: 500,
+            large_oom: 503,
+            large_error: 500,
+            driver: 503,
+            invalid: 400,
+        }
+        for marks, initial, streaks in (
+            ((oom, oom, late, late), 0, (1, 2, 3)),
+            ((invalid, oom, oom, oom), 0, (1, 2, 3)),
+            ((invalid, late, oom, late), 0, (1, 2, 3)),
+            ((late, model_error, late, late), 0, (1, 2, 3)),
+            ((large_oom,), 1, (1, 1, 1)),
+            ((invalid, large_oom), 1, (1, 1, 1)),
+            ((large_error, large_oom, invalid, late), 0, (1, 2, 3)),
+            ((driver,) * 4, 0, (1, 2, 3)),
+            ((invalid, invalid), 1, (1, 1, 1)),
+            ((late, invalid, late), 1, (1, 1, 1)),
+            ((ok, invalid, oom, late), 2, (0, 0, 0)),
+        ):
+            with (
+                self.subTest(marks=marks),
+                patch("pose_core.PoseCore", FailingModel),
+                patch("engine.decode", decode_size),
+                patch("pose_core.service_predict", expire_marked),
+                patch("lifecycle.threading.Timer") as exit_timer,
+            ):
+                client = await self.client(
+                    BACKEND="real",
+                    BATCH_SIZE=str(len(marks)),
+                    BATCH_WAIT_MS="1000",
+                    QUEUE_TIMEOUT_MS="2000",
+                    MODEL_ERROR_LIMIT="3",
+                )
+                routes = next(
+                    r.handler.__self__ for r in client.app.router.routes() if r.method == "POST"
+                )
+                engine = routes.batcher.engine
+                engine.consecutive_errors = initial
+                for expected in streaks:
+                    replies = await asyncio.gather(
+                        *(
+                            self.send(client, b"bad jpeg" if m == invalid else jpeg(m), str(i))
+                            for i, m in enumerate(marks)
+                        )
+                    )
+                    for mark, reply in zip(marks, replies, strict=True):
+                        self.assertEqual(reply.status, status_by_mark[mark])
+                        if reply.status == 503:
+                            self.assertEqual(
+                                reply.headers["X-Rejection-Reason"],
+                                "deadline" if mark == late else "backend_error",
+                            )
+                    # Split retries can publish individual responses before batch accounting.
+                    await asyncio.wait_for(finished(routes.batcher), 2)
+                    self.assertEqual(engine.consecutive_errors, expected)
+                    self.assertEqual(
+                        (await client.get("/health")).status, 503 if expected == 3 else 200
+                    )
+                await client.close()
+                if streaks[-1] == 3:
+                    exit_timer.assert_called_once_with(1, unittest.mock.ANY, args=(1,))
+                    exit_timer.return_value.start.assert_called_once()
+                else:
+                    exit_timer.assert_not_called()
+
+    async def test_retry_crossing_ten_seconds_cannot_return_http_success(self):
+        now = [time.monotonic()]
+        first_received = threading.Event()
+
+        class SlowRetry(CpuModel):
+            late_mark = None
+
+            class cuda:
+                OutOfMemoryError = MemoryError
+                empty_cache = staticmethod(lambda: None)
+
+            def predict(self, images):
+                if len(images) > 1:
+                    self.late_mark = int(images[-1][0, 0, 0])
+                    now[0] += 1
+                    raise MemoryError("retry separately")
+                if int(images[0][0, 0, 0]) == self.late_mark:
+                    if not first_received.wait(2):
+                        raise AssertionError("First subgroup was not delivered")
+                    now[0] += 10
+                return super().predict(images)
+
+        with patch("pose_core.PoseCore", SlowRetry):
+            client = await self.client(
+                BACKEND="real",
+                BATCH_SIZE="2",
+                QUEUE_POLICY="fifo",
+                BATCH_WAIT_MS="1000",
+                QUEUE_TIMEOUT_MS="2000",
+            )
+            with (
+                patch("pose_core.monotonic", side_effect=lambda: now[0]),
+                patch("http_routes.monotonic", side_effect=lambda: now[0]),
+            ):
+                requests = {
+                    asyncio.create_task(self.send(client, jpeg(i), str(i))): str(i) for i in (2, 1)
+                }
+                try:
+                    done, pending = await asyncio.wait(
+                        requests, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    (first_task,) = done
+                    first = first_task.result()
+                    self.assertEqual(first.status, 200)
+                    self.assertEqual((await first.json())["request_id"], requests[first_task])
+                finally:
+                    first_received.set()
+                (late_task,) = pending
+                late = await late_task
+            self.assertEqual((late.status, late.headers["X-Rejection-Reason"]), (503, "deadline"))
+            self.assertEqual(await late.read(), b"")
+
+    async def test_response_prepare_checks_absolute_deadline_after_serialization(self):
+        from http_routes import PredictionResponse
+
+        client = await self.client()
+        prepare = PredictionResponse.prepare
+
+        async def at_boundary(response, request):
+            with patch("http_routes.monotonic", return_value=response.deadline):
+                return await prepare(response, request)
+
+        with patch.object(PredictionResponse, "prepare", at_boundary):
+            response = await self.send(client, jpeg())
+        self.assertEqual(
+            (response.status, response.headers["X-Rejection-Reason"]), (503, "deadline")
+        )
+        self.assertEqual(await response.read(), b"")
+
     async def test_internal_batch_error_counted_once_without_retry(self):
         engine = RealBackend(1, "fp32", error_limit=2)
         self.addCleanup(engine.close)
@@ -341,23 +603,47 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(summary["rejected_all_by_reason"].values()), 4)
 
 
-class LoggingTests(unittest.TestCase):
+class LoggingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_startup_failure_summary_and_shutdown_share_rolling_log_budget(self):
+        clock = Mock(return_value=99.9)
+        timestamps = []
+
+        class Sink(io.StringIO):
+            def write(self, line):
+                if line.strip():
+                    timestamps.append(clock())
+                return super().write(line)
+
+        async def advance(seconds):
+            clock.return_value += seconds
+
+        metrics = Metrics(stream=Sink())
+        with (
+            patch("metrics.time", monotonic=clock),
+            patch("metrics.asyncio.sleep", side_effect=advance),
+        ):
+            for name in ("starting", "ready", "fail_stop", "summary", "draining", "stopped"):
+                await metrics.event(name)
+        self.assertEqual(len(timestamps), 6)
+        for start, third in zip(timestamps, timestamps[2:]):
+            self.assertGreaterEqual(third - start, 1)
+
     def test_engine_identity_in_both_summary_profiles(self):
         for profile in ("verbose", "normal"):
             for backend in ("fake", "real", "mock"):
                 with patch("metrics.Resources"):
                     self.assertEqual(Metrics(profile, backend).summary(0)["backend"], backend)
 
-    def test_rate_profiles_and_native_dump(self):
+    async def test_rate_profiles_and_native_dump(self):
         sink = io.StringIO()
         metrics = Metrics("verbose", stream=sink)
-        for _ in range(12):
-            metrics.event("starting")
+        await metrics.event("starting")
+        await metrics.event("ready")
         metrics.native.observe("stderr", "CUDA runtime warning 12")
         metrics.native.observe("stderr", "CUDA runtime warning 15")
-        metrics.event("fail_stop", native=metrics.native.snapshot(recent=True))
+        await metrics.event("fail_stop", native=metrics.native.snapshot(recent=True))
         lines = [json.loads(line) for line in sink.getvalue().splitlines()]
-        self.assertEqual(len(lines), 5)
+        self.assertEqual([row["event"] for row in lines], ["starting", "ready", "fail_stop"])
         self.assertTrue(all("target" in line for line in lines))
         native = lines[-1]["native"]
         self.assertEqual(native["counts"], {"stderr.cuda": 2})
@@ -405,6 +691,7 @@ class StartupTests(unittest.TestCase):
     def test_invalid_settings_report_key_before_start(self):
         for env, name in (
             ({"QUEUE_LIMIT": "2"}, "QUEUE_LIMIT"),
+            ({"REQUEST_DEADLINE_MS": "10001"}, "REQUEST_DEADLINE_MS"),
             ({"MAX_IMAGE_PIXELS": "oops"}, "MAX_IMAGE_PIXELS"),
             ({"DET_FASTPATH": "yes"}, "DET_FASTPATH"),
             ({"GPU_MEM_LIMIT_MB": "-1"}, "GPU_MEM_LIMIT_MB"),

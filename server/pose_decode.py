@@ -1,3 +1,5 @@
+import traceback
+
 import numpy as np
 
 
@@ -71,6 +73,26 @@ class ModelError(RuntimeError):
     """A model result violates its output contract."""
 
 
+class DeviceError(RuntimeError):
+    """A device failed while serving a group of images."""
+
+
+def device_error(exc: Exception) -> bool:
+    return any(
+        tag in str(exc).lower() for tag in ("cuda", "cudnn", "cublas", "cusolver", "device-side")
+    )
+
+
+class SingleImageOOM(DeviceError):
+    """One image still exhausted device memory when inferred alone."""
+
+
+def error_location(exc: Exception) -> str:
+    # Keep the diagnostic without retaining CUDA tensors through traceback frames.
+    frame = traceback.extract_tb(exc.__traceback__, limit=-1)[0]
+    return f"{type(exc).__name__} at {frame.filename}:{frame.lineno} {frame.name}: {str(exc)[:160]}"
+
+
 def pose_row(pose):
     try:
         return dict(
@@ -80,4 +102,4 @@ def pose_row(pose):
     except InvalidPrediction as exc:
         return exc
     except (AttributeError, ValueError, TypeError) as exc:
-        return ModelError(str(exc))
+        return ModelError(error_location(exc))

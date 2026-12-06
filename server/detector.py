@@ -1,6 +1,30 @@
 import numpy as np
 
 
+def check_finite(levels):
+    import torch
+
+    if not torch.stack([level.isfinite().all() for level in levels]).all().item():
+        raise FloatingPointError("nonfinite model output")
+
+
+def feature_precision(extract, half, guarded):
+    import torch
+
+    def forward(inputs):
+        if not half():
+            return extract(inputs)
+        check = guarded()
+        with torch.autocast("cuda", dtype=torch.float16, cache_enabled=not check):
+            features = extract(inputs)
+        levels = tuple(level.float() for level in features)
+        if check:
+            check_finite(levels)
+        return levels
+
+    return forward
+
+
 def person_box(prediction, image):
     return selected_box(prediction.pred_instances, image.shape[:2])
 

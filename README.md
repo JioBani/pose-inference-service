@@ -23,13 +23,15 @@ docker run --rm --network none --read-only --tmpfs /tmp --user 10001:10001 --cap
 ruff check . && ruff format --check .
 ```
 
-The CPU suite sends JPEGs over HTTP and checks IDs, coordinates, admission limits, deadlines and model failures with a deterministic model.
+The CPU suite sends JPEGs over HTTP and checks IDs, coordinates, admission limits, deadlines and model failures with a deterministic model. For standalone CPU HTTP tests, build `server/Dockerfile` and run with `BACKEND=fake`.
 
 ## HTTP API
 
 `GET /health` returns 503 during model loading and warm-up, then 200 when the service can accept inference requests.
 
 `POST /infer` accepts raw JPEG bytes and requires an `X-Request-Id` header.
+
+Successful real-model responses report the detector precision used for that row in `X-Detector-Precision` (`fp16` or `fp32`). The process-local `X-Inference-Batch` matches `batch_id` in precision transition logs. A successful FP32 retry reports `fp32`.
 
 ```sh
 curl --fail-with-body -H 'Content-Type: image/jpeg' -H 'X-Request-Id: frame-42' \
@@ -44,9 +46,7 @@ A 200 response contains the same ID in `request_id`, 133 image-space `[x, y]` pa
 |---|---|---|
 | `HOST`, `PORT` | `0.0.0.0`, `8080` | HTTP listen address and port |
 | `BACKEND`, `PRECISION` | `real`, `fp32` | The GPU backend supports `fp32`, `det_fp16` and `fp16`. Selecting `BACKEND=fake` explicitly produces synthetic responses and a startup warning. |
-| `ENGINE` | Unset | Select `real` explicitly or inherit `BACKEND`. The optional test image adds the `mock` engine. Selecting `mock` in the production image exits with configuration error 2. |
-| `MOCK_TIMING_PROFILE`, `MOCK_SCENARIO` | `/mock/timing-profile.json`, `representative` | In mock mode, mount a version 1 timing profile read-only. Select `local`, `pessimistic`, `representative` or `optimistic`. Batch sizes 1–4 and precisions FP32/FP16 are supported. |
-| `MOCK_STARTUP_MS`, `MOCK_SLOWDOWN_FILE`, `MOCK_WRONG_PROB` | 0, unset, profile value | Simulated warm-up delay, optional file containing a positive duration multiplier reread each batch, and residual error probability for images outside the profile’s explicit error list. |
+| `ENGINE` | Unset | Leave unset to use `BACKEND`. An explicit `ENGINE=real` takes precedence. `ENGINE=mock` requires a separate test extension and exits with configuration error 2 in this image. |
 | `CUDNN_BENCHMARK`, `CHANNELS_LAST` | `0`, `off` | Set the first to `1` for cuDNN convolution autotuning. Set the second to `det`, `pose` or `both` for channels-last model weights and inputs. Either option can change keypoint values. |
 | `BATCH_SIZE`, `BATCH_WAIT_MS` | 4, 0 ms | Maximum batch size and batching delay |
 | `QUEUE_POLICY`, `QUEUE_LIMIT`, `QUEUE_TIMEOUT_MS` | `lifo`, 4, 500 ms | Queue order (`fifo` or `lifo`), maximum pending jobs and queue deadline |
@@ -58,12 +58,23 @@ A 200 response contains the same ID in `request_id`, 133 image-space `[x, y]` pa
 | `LOG_PROFILE` | `verbose` | Structured summary every 10 seconds with the three slowest requests. `normal` emits a summary every 30 seconds. Stage times are batch wall times on the host. GPU statistics are sampled when NVML is available. |
 | `PIPELINE_PREFETCH` | 0 | Prepare accepted JPEGs for the next batch on CPU while the GPU processes the current batch. Batch output order and request IDs are preserved. |
 | `DET_FASTPATH`, `POSE_DECODE_FAST` | 1, 1 (reference FP32) | Optional FP32 person selection and batched pose decoding. Validate coordinates before enabling either. |
+| `OVERLOAD_DET_FP16` | 0 | If selected for deployment, the template enables this with `1`. Otherwise the code remains present and disabled. Requires `PRECISION=fp32`. |
+| `FORCE_DET_PRECISION` | Unset | Testing only. Force `fp32` or `fp16` for the detector backbone and neck on HTTP inference batches. The pose model stays FP32. |
+| `DET_FP16_WINDOW_S`, `DET_FP16_QUIET_S` | 5, 10 seconds | Ingress measurement and sustained eviction window for entry, and eviction-free window for recovery. |
+| `DET_FP16_ENTER_RATIO`, `DET_FP16_EXIT_RATIO` | 1.25, 0.9 | Multipliers of the measured FP32 processing rate for entry and recovery. |
+| `DET_FP16_MIN_FP32_S`, `DET_FP16_MIN_FP16_S` | 5, 15 seconds | Minimum time in each mode before automatic switching. |
 
-Both budgets match the ten-second client limit so a slow upload can still succeed. Queue residence is separately limited to 500 ms after admission. An idle worker accepts requests with time remaining. While the worker is busy, admission compares the remaining budget with p95 of up to 32 successful batches from the last 60 seconds, capped at the model watchdog. When forming a batch, the worker checks queued requests again using the time left after waiting. A request admitted to an idle worker bypasses the estimate only in the first batch selected after admission. If a newer request overtakes it under LIFO, its next batch rechecks the remaining budget. The probe allowed after three consecutive predictive rejections also bypasses the estimate. Both still require a positive remaining budget. A dispatched batch runs to completion under the model watchdog.
+Automatic mode samples completed one-second intervals. It enters FP16 when every interval in the ingress window contains a LIFO eviction and the mean ingress rate reaches the entry threshold. It returns to FP32 after the quiet window or when mean ingress falls below the exit threshold, subject to minimum residence time. The capacity estimate divides completed predictions by active processing time over the last 32 successful FP32 batches and freezes during FP16.
+
+The two modes share weights. Only the detector backbone and neck run under autocast. FP16 rounding can change the selected person box and final keypoints. The head, person selection, pose model and coordinate conversion use FP32. An FP16 exception or nonfinite result permanently disables FP16 for the lifetime of the worker, including forced mode. The affected batch retries in FP32 within the existing request and model deadlines. The service emits a rate-limited `detector_precision` event for each transition.
+
+Both budgets match the ten-second client limit so a slow upload can still succeed. Queue residence is separately limited to 500 ms after admission. An idle worker accepts requests with time remaining. While the worker is busy, admission compares the remaining budget with p95 of up to 32 successful batches from the last 60 seconds, capped at the model watchdog. When forming a batch, the worker checks queued requests again using the time left after waiting. A request admitted to an idle worker bypasses the estimate only in the first batch selected after admission. If a newer request overtakes it under LIFO, its next batch rechecks the remaining budget. The probe allowed after three consecutive predictive rejections also bypasses the estimate. Both still require a positive remaining budget. A dispatched batch runs under its own model watchdog. The request budget is at most ten seconds. At expiry the handler returns 503 with reason `deadline`. It checks the time again after serializing a successful prediction.
 
 The service accepts JPEGs up to 64 MiB and 108 megapixels. At default concurrency, 16 uploads, four queued bodies and four in-flight bodies can hold 1.5 GiB of encoded content. Decode runs on at most four images simultaneously. LIFO requires the queue limit to be at least the batch size.
 
-The mock engine checks JPEGs, consumes the sampled CPU time on one worker thread and sleeps for simulated GPU work. It returns 133 pairs and triples of zeros for a successful synthetic prediction. An injected prediction error sets each x coordinate to 100. An optional `X-Mock-Image-Key` request header selects a profile key. Its default is the SHA-256 hex digest of the JPEG, so repeated images receive consistent predictions across replicas. The `loop_lag_ms.p99` log field is the 99th percentile of event-loop delay samples in that summary window.
+On CUDA OOM the worker clears the allocator cache and halves the failed group, down to individual images. Before each retry it checks each request's remaining time against the recent batch estimate and the elapsed inference attempts. Rows with insufficient time receive 503 with reason `deadline`. Successful subgroups return their predictions as soon as they finish. A single-image OOM returns 503 with reason `backend_error`. An internal model error affects only the subgroup that raised it.
+
+A batch with any successful prediction resets the device/model failure streak. Otherwise, a confirmed device or internal model error counts once toward `MODEL_ERROR_LIMIT`, regardless of image size. The size exception applies only to an image that still runs out of memory when inferred alone and has at least 24 million pixels (6000 x 4000). Such a row, an input error or an expired request leaves the streak unchanged when there is no countable failure in the batch. Logs share a two-line rolling one-second limit across startup, summaries and shutdown.
 
 The `X-Backend` header on `/health` and the `backend` field on periodic summaries identify the active engine.
 
@@ -71,8 +82,10 @@ The `X-Backend` header on `/health` and the `backend` field on periodic summarie
 
 The internal ALB uses `round_robin` across eight ECS tasks. At stack creation the Auto Scaling group requests eight g6.xlarge hosts (minimum, desired and maximum are all eight). The EC2 service requests eight tasks, each reserving one GPU. Check that all eight targets are healthy before starting load. ECS replaces a stopped task on an eligible host with a free GPU. Auto Scaling replaces a failed EC2 host and its replacement registers with ECS. During a rolling update ECS can stop one of eight healthy tasks first (minimum healthy percentage 87).
 
-The template defaults to `BatchProfile=b4q4` (maximum batch size 4 and queue limit 4), `QueuePolicy=lifo` and `BatchWaitMs=0`. Measure correct responses per second on one L4 for each profile. Consider `b2q2` only if B4 throughput is at most 1.05 times B2 throughput and seven times B4 throughput is below 165 correct responses/s. Both profiles use LIFO and zero batch wait by default.
+The template defaults to `BatchProfile=b4q4` (maximum batch size 4 and queue limit 4), `QueuePolicy=lifo` and `BatchWaitMs=0`. Selecting `b2q2` sets both the batch and queue limit to 2.
 
-The task explicitly sets `BACKEND=real`, `MAX_IMAGE_PIXELS=108000000`, `MAX_BODY_BYTES=67108864` (64 MiB), and `MAX_RECEIVING=16`. For a rebuilt image, compare the public manifest digest with the build manifest digest and its config descriptor digest with the build config digest. Record the verified manifest digest in `exam/images.json`.
+The task sets `BACKEND=real` and `PRECISION=fp32`. The template leaves `OVERLOAD_DET_FP16` unset, so automatic switching defaults to off. Input limits are `MAX_IMAGE_PIXELS=108000000`, `MAX_BODY_BYTES=67108864` (64 MiB) and `MAX_RECEIVING=16`. The healthy-target alarm checks whether the minimum healthy target count falls below eight for two consecutive 60-second periods.
 
-The template sets `DET_FASTPATH=1`, `POSE_DECODE_FAST=1` and `PIPELINE_PREFETCH=0`. Disabling prefetch avoids decoding requests later evicted by LIFO. At 750 requests/s, one RTX 2060 retained 97.71% of its correct-response throughput at 208 requests/s. The `LogProfile` parameter sets `LOG_PROFILE` and defaults to `verbose` (10-second summaries). Select `normal` for 30-second summaries. [Deployment template](exam/template.yaml) · [Image mapping](exam/images.json)
+Before deployment, replace the pending entry in `exam/images.json` with the verified public image reference. Check the public manifest digest and the referenced config digest against the build record.
+
+The template sets `DET_FASTPATH=1`, `POSE_DECODE_FAST=1` and `PIPELINE_PREFETCH=0`. Disabling prefetch avoids decoding requests later evicted by LIFO. The `LogProfile` parameter sets `LOG_PROFILE` and defaults to `verbose` (10-second summaries). Select `normal` for 30-second summaries. [Deployment template](exam/template.yaml) · [Image mapping](exam/images.json)

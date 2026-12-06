@@ -5,14 +5,45 @@ from time import monotonic
 from typing import Protocol
 
 import numpy as np
+from admission import Busy, retry_budget
 from config import flag
-from pose_decode import InvalidPrediction, ModelError
-from preprocess import cv2, decode
+from pose_decode import (
+    DeviceError,
+    InvalidPrediction,
+    ModelError,
+    SingleImageOOM,
+    device_error,
+    error_location,
+)
+from preprocess import Prepared, cv2, decode
 from timing import active_stage
 
 
 class FatalInferenceError(RuntimeError):
     pass
+
+
+class DetectorPrediction(dict):
+    def __init__(self, row: dict, precision: str, batch_id: int):
+        super().__init__(row)
+        self.precision = precision
+        self.batch_id = batch_id
+
+
+def try_half(core, images):
+    core.adaptive_half = True
+    try:
+        rows = core.predict(images)
+        if len(rows) != len(images):
+            raise ModelError("FP16 batch size mismatch")
+        for row in rows:
+            if isinstance(row, Exception):
+                raise row
+            if not all(np.isfinite(row[key]).all() for key in ("keypoints_2d", "keypoints_3d")):
+                raise FloatingPointError("nonfinite prediction")
+        return rows
+    finally:
+        core.adaptive_half = False
 
 
 class Engine(Protocol):
@@ -69,6 +100,10 @@ class RealBackend(ImageBackend):
         self.error_limit = error_limit
         self.timeout = timeout
         self.consecutive_errors = 0
+        self.failure_cause = None
+        self.control = None
+        self.on_transition = None
+        self.batch_id = 0
 
     def load(self):
         from pose_core import PoseCore
@@ -95,18 +130,35 @@ class RealBackend(ImageBackend):
             except InvalidPrediction as exc:
                 return exc
             except (ValueError, RuntimeError, cv2.error) as exc:
-                return ModelError(str(exc))
+                return ModelError(error_location(exc))
 
         return asyncio.get_running_loop().run_in_executor(self.pool, prepare_one)
 
     async def predict(self, bodies: list) -> list:
+        control = self.control
+        start = monotonic()
+        self.batch_id += 1
+        if control:
+            reason = control.select()
+            if reason:
+                self.on_transition(
+                    "fp16" if control.half else "fp32",
+                    reason,
+                    False,
+                    control.capacity,
+                    self.batch_id,
+                )
+        use_half = bool(control and control.half)
         try:
-            return await asyncio.wait_for(self._predict(bodies), self.timeout)
+            rows = await asyncio.wait_for(self._predict(bodies), self.timeout)
         except asyncio.TimeoutError as exc:
             raise FatalInferenceError("inference timeout") from exc
+        if control and not use_half:
+            control.completed_fp32(sum(isinstance(row, dict) for row in rows), monotonic() - start)
+        return rows
 
     async def _predict(self, bodies: list) -> list:
-        from pose_core import BatchTooLarge, Prepared, service_predict
+        from pose_core import service_predict
 
         with active_stage("decode"):
             if self.prefetch:
@@ -117,51 +169,107 @@ class RealBackend(ImageBackend):
                 images = await self.decode_batch(bodies)
         valid = [i for i, image in enumerate(images) if isinstance(image, (Prepared, np.ndarray))]
         if not valid:
-            return self.check_rows(images)
+            self.record_batch(images, images)
+            return images
+        if self.control and self.control.half:
+            half_start = monotonic()
+            loop = asyncio.get_running_loop()
+            try:
+                predictions = await loop.run_in_executor(
+                    self.worker, copy_context().run, try_half, self.core, [images[i] for i in valid]
+                )
+            except Exception as exc:
+                reason = type(exc).__name__
+                oom = isinstance(exc, self.core.cuda.OutOfMemoryError)
+                self.control.disable()
+            else:
+                for index, row in zip(valid, predictions, strict=True):
+                    images[index] = DetectorPrediction(row, "fp16", self.batch_id)
+                self.record_batch(images, images)
+                return images
+            if oom:
+                # The failed attempt's traceback has released its tensors before cleanup.
+                try:
+                    await loop.run_in_executor(self.worker, self.core.cuda.empty_cache)
+                except Exception as exc:
+                    reason += f"/empty_cache:{type(exc).__name__}"
+            self.on_transition("fp32", reason, True, self.control.capacity, self.batch_id)
+            budget = retry_budget.get()
+            if budget:
+                now = monotonic()
+                estimate = max(budget.estimate, now - half_start)
+                eligible = []
+                for i in valid:
+                    remaining = budget.deadlines[i] - now
+                    if remaining <= 0 or remaining < estimate:
+                        images[i] = Busy("deadline")
+                        budget.publish(i, images[i])
+                    else:
+                        eligible.append(i)
+                valid = eligible
+                if not valid:
+                    self.record_batch(images, images)
+                    return images
+        device_cause = None
+        precision = "fp32" if self.precision == "fp32" else "fp16"
+        batch_id = self.batch_id
+
+        def predict(group):
+            # Split retries may publish a successful row before the full batch returns.
+            return [
+                DetectorPrediction(row, precision, batch_id) if isinstance(row, dict) else row
+                for row in self.core.predict(group)
+            ]
+
         try:
             predictions = await asyncio.get_running_loop().run_in_executor(
                 self.worker,
                 copy_context().run,
                 service_predict,
-                self.core.predict,
+                predict,
                 [images[i] for i in valid],
                 self.core.cuda,
+                retry_budget.get(),
+                valid,
             )
-            if len(predictions) != len(valid):
-                raise ModelError("model batch size mismatch")
-        except BatchTooLarge:
-            raise
-        except (
-            RuntimeError,
-            ValueError,
-            TypeError,
-            AttributeError,
-            self.core.cuda.OutOfMemoryError,
-        ) as exc:
-            device_failure = isinstance(exc, self.core.cuda.OutOfMemoryError) or any(
-                token in str(exc).lower()
-                for token in ("cuda", "cudnn", "cublas", "cusolver", "device-side")
-            )
-            if device_failure:
-                self.consecutive_errors += 1
-                if self.consecutive_errors >= self.error_limit:
-                    raise FatalInferenceError("consecutive device failures") from exc
-                raise
-            predictions = [ModelError(str(exc))] * len(valid)
+        except Exception as exc:
+            if isinstance(exc, self.core.cuda.OutOfMemoryError) or device_error(exc):
+                device_cause = exc
+                failure = DeviceError(error_location(exc))
+            else:
+                failure = ModelError(error_location(exc))
+            predictions = [failure] * len(valid)
+        rows = images.copy()
         for index, prediction in zip(valid, predictions, strict=True):
-            images[index] = prediction
-        return self.check_rows(images)
+            rows[index] = prediction
+        self.record_batch(images, rows, device_cause)
+        del device_cause  # A recoverable CUDA traceback references this frame and its images.
+        return rows
+
+    @staticmethod
+    def input_pixels(image) -> int:
+        pixels = image.image if isinstance(image, Prepared) else image
+        return pixels.shape[0] * pixels.shape[1] if pixels.ndim >= 2 else 0
 
     @property
     def fatal_model_error(self) -> bool:
         return self.consecutive_errors >= self.error_limit
 
-    def check_rows(self, images: list) -> list:
-        if any(isinstance(row, ModelError) for row in images):
-            self.consecutive_errors += 1
-        elif any(isinstance(row, dict) for row in images):
+    def record_batch(self, images: list, rows: list, device_cause: Exception | None = None) -> None:
+        if any(isinstance(row, dict) for row in rows):
             self.consecutive_errors = 0
-        return images
+            self.failure_cause = None
+            return
+        for image, row in zip(images, rows, strict=True):
+            if isinstance(row, SingleImageOOM) and self.input_pixels(image) >= 24_000_000:
+                continue
+            if isinstance(row, (DeviceError, ModelError)):
+                self.consecutive_errors += 1
+                # Keep the original CUDA traceback only when the supervisor will exit.
+                self.failure_cause = (
+                    device_cause if device_cause and self.fatal_model_error else row
+                )
+                return
 
     def close(self) -> None:
         super().close()
