@@ -13,7 +13,7 @@ from engine import FatalInferenceError, RealBackend
 from lifecycle import Lifecycle
 from metrics import Metrics
 from pose_core import service_predict
-from pose_decode import SingleImageOOM
+from pose_decode import DeviceError, ModelError, SingleImageOOM
 from preprocess import Prepared
 from timing import active_stage
 
@@ -158,6 +158,38 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
             await self.engine.predict([b"a", b"b"])
             self.assertEqual(self.engine.consecutive_errors, 1)
         self.assertEqual(self.engine.core.cuda.empty_cache.call_count, 9)
+
+    async def test_invalid_image_with_large_oom_leaves_existing_streak_unchanged(self):
+        self.engine.core.predict = Mock(side_effect=MemoryError("allocation"))
+        self.engine.consecutive_errors = 1
+        phone = np.broadcast_to(np.uint8(0), (4000, 6000, 3))
+        self.engine.decode_batch = AsyncMock(return_value=[None, phone])
+        for _ in range(3):
+            invalid, oversized_failure = await self.engine.predict([b"bad jpeg", b"large jpeg"])
+            self.assertIsNone(invalid)
+            self.assertIsInstance(oversized_failure, SingleImageOOM)
+            self.assertEqual(self.engine.consecutive_errors, 1)
+
+    async def test_whole_group_cuda_failure_keeps_invalid_row_and_fatal_cause(self):
+        driver_error = RuntimeError("CUDA driver error")
+        self.engine.core.predict = Mock(side_effect=driver_error)
+        self.engine.decode_batch = AsyncMock(return_value=[None, np.zeros((2, 2, 3), np.uint8)])
+        for expected in (1, 2):
+            invalid, failure = await self.engine.predict([b"bad", b"valid"])
+            self.assertIsNone(invalid)
+            self.assertIsInstance(failure, DeviceError)
+            self.assertEqual(self.engine.consecutive_errors, expected)
+        self.assertIs(self.engine.failure_cause, driver_error)
+        self.assertIsNotNone(driver_error.__traceback__)
+
+    async def test_prefetch_model_failure_uses_decoded_size(self):
+        self.engine.prefetch = True
+        self.engine.core.prepare_images = Mock(side_effect=ValueError("invalid model output"))
+        for shape, expected in (((4000, 6000, 3), 0), ((10, 10, 3), 1)):
+            with patch("engine.decode", return_value=np.broadcast_to(np.uint8(0), shape)):
+                (failure,) = await self.engine.predict([b"valid"])
+            self.assertIsInstance(failure, ModelError)
+            self.assertEqual(self.engine.consecutive_errors, expected)
 
     async def test_timeout_ignores_unfinished_stage_metrics(self):
         release = threading.Event()

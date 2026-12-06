@@ -11,11 +11,10 @@ from pose_decode import (
     DeviceError,
     InvalidPrediction,
     ModelError,
-    SingleImageOOM,
     device_error,
     error_location,
 )
-from preprocess import cv2, decode
+from preprocess import Prepared, cv2, decode
 from timing import active_stage
 
 
@@ -104,7 +103,9 @@ class RealBackend(ImageBackend):
             except InvalidPrediction as exc:
                 return exc
             except (ValueError, RuntimeError, cv2.error) as exc:
-                return ModelError(error_location(exc))
+                failure = ModelError(error_location(exc))
+                failure.input_pixels = image.shape[0] * image.shape[1]
+                return failure
 
         return asyncio.get_running_loop().run_in_executor(self.pool, prepare_one)
 
@@ -115,7 +116,7 @@ class RealBackend(ImageBackend):
             raise FatalInferenceError("inference timeout") from exc
 
     async def _predict(self, bodies: list) -> list:
-        from pose_core import Prepared, service_predict
+        from pose_core import service_predict
 
         with active_stage("decode"):
             if self.prefetch:
@@ -126,7 +127,9 @@ class RealBackend(ImageBackend):
                 images = await self.decode_batch(bodies)
         valid = [i for i, image in enumerate(images) if isinstance(image, (Prepared, np.ndarray))]
         if not valid:
-            return self.check_rows(images)
+            self.record_batch(images, images)
+            return images
+        device_cause = None
         try:
             predictions = await asyncio.get_running_loop().run_in_executor(
                 self.worker,
@@ -145,45 +148,43 @@ class RealBackend(ImageBackend):
             AttributeError,
             self.core.cuda.OutOfMemoryError,
         ) as exc:
-            device_failure = isinstance(exc, self.core.cuda.OutOfMemoryError) or device_error(exc)
-            if device_failure:
-                self.consecutive_errors += 1
-                if self.consecutive_errors >= self.error_limit:
-                    raise FatalInferenceError("consecutive device failures") from exc
-                raise
-            predictions = [ModelError(error_location(exc))] * len(valid)
-        large_oom = (
-            len(valid) == len(images)
-            and all(isinstance(p, SingleImageOOM) for p in predictions)
-            and all(self.large_input(images[i]) for i in valid)
-        )
+            if isinstance(exc, self.core.cuda.OutOfMemoryError) or device_error(exc):
+                device_cause = exc
+                failure = DeviceError(error_location(exc))
+            else:
+                failure = ModelError(error_location(exc))
+            predictions = [failure] * len(valid)
+        rows = images.copy()
         for index, prediction in zip(valid, predictions, strict=True):
-            images[index] = prediction
-        return self.check_rows(images, large_oom)
+            rows[index] = prediction
+        self.record_batch(images, rows, device_cause)
+        del device_cause  # A recoverable CUDA traceback references this frame and its images.
+        return rows
 
     @staticmethod
-    def large_input(image) -> bool:
-        from preprocess import Prepared
-
+    def input_pixels(image) -> int:
+        if isinstance(image, ModelError):
+            return image.input_pixels
         pixels = image.image if isinstance(image, Prepared) else image
-        return pixels.ndim >= 2 and pixels.shape[0] * pixels.shape[1] >= 24_000_000
+        return pixels.shape[0] * pixels.shape[1] if pixels.ndim >= 2 else 0
 
     @property
     def fatal_model_error(self) -> bool:
         return self.consecutive_errors >= self.error_limit
 
-    def check_rows(self, images: list, large_oom: bool = False) -> list:
-        if any(isinstance(row, dict) for row in images):
+    def record_batch(self, images: list, rows: list, device_cause: Exception | None = None) -> None:
+        if any(isinstance(row, dict) for row in rows):
             self.consecutive_errors = 0
             self.failure_cause = None
-        elif (
-            images
-            and not large_oom
-            and all(isinstance(row, (DeviceError, ModelError)) for row in images)
-        ):
-            self.consecutive_errors += 1
-            self.failure_cause = images[0]
-        return images
+            return
+        for image, row in zip(images, rows, strict=True):
+            if isinstance(row, (DeviceError, ModelError)) and self.input_pixels(image) < 24_000_000:
+                self.consecutive_errors += 1
+                # Keep the original CUDA traceback only when the supervisor will exit.
+                self.failure_cause = (
+                    device_cause if device_cause and self.fatal_model_error else row
+                )
+                return
 
     def close(self) -> None:
         super().close()

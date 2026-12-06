@@ -72,6 +72,8 @@ class InvalidPrediction(ValueError):
 class ModelError(RuntimeError):
     """A model result violates its output contract."""
 
+    input_pixels = 0
+
 
 class DeviceError(RuntimeError):
     """A device failed while serving a group of images."""
