@@ -20,7 +20,9 @@ class Routes:
         self.receivers = Receivers(config.receiving)
 
     async def health(self, request: web.Request) -> web.Response:
-        return web.Response(status=200 if self.batcher.ready else 503)
+        return web.Response(
+            status=200 if self.batcher.ready else 503, headers={"X-Backend": self.config.backend}
+        )
 
     def new_body(self, request: web.Request) -> bytearray:
         return bytearray()

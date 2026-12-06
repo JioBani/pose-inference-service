@@ -99,6 +99,21 @@ class CpuModel:
 
 
 class HttpTests(unittest.IsolatedAsyncioTestCase):
+    async def test_health_reports_backend_in_both_states(self):
+        from http_routes import Routes
+
+        for backend in ("real", "fake", "mock"):
+            for ready in (False, True):
+                routes = Routes(
+                    SimpleNamespace(backend=backend, receiving=1),
+                    SimpleNamespace(ready=ready),
+                    Mock(),
+                )
+                response = await routes.health(Mock())
+                self.assertEqual(response.status, 200 if ready else 503)
+                self.assertEqual(response.headers["X-Backend"], backend)
+                self.assertFalse(response.body)
+
     async def client(self, **env):
         settings = {"BACKEND": "fake", "BATCH_WAIT_MS": "2", "FAKE_BATCH_MS": "1", **env}
         context = patch.dict(os.environ, settings)

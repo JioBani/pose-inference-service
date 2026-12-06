@@ -65,6 +65,8 @@ The service accepts JPEGs up to 64 MiB and 108 megapixels. At default concurrenc
 
 The mock engine checks JPEGs, consumes the sampled CPU time on one worker thread and sleeps for simulated GPU work. It returns 133 pairs and triples of zeros for a successful synthetic prediction. An injected prediction error sets each x coordinate to 100. An optional `X-Mock-Image-Key` request header selects a profile key. Its default is the SHA-256 hex digest of the JPEG, so repeated images receive consistent predictions across replicas. The `loop_lag_ms.p99` log field is the 99th percentile of event-loop delay samples in that summary window.
 
+The `X-Backend` header on `/health` and the `backend` field on periodic summaries identify the active engine.
+
 ## Deployment settings
 
 The internal ALB uses `round_robin` across healthy ECS tasks. The GPU Auto Scaling group starts empty. Once the capacity provider is associated, the service requests four tasks, each requiring one GPU. ECS initially launches two hosts, then adds capacity after warm-up. When all four targets are healthy the service is ready for load. It scales to eight tasks at a target of 90 requests per minute per target.
