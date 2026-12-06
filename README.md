@@ -73,10 +73,10 @@ The `X-Backend` header on `/health` and the `backend` field on periodic summarie
 
 The internal ALB uses `round_robin` across eight ECS tasks. At stack creation the Auto Scaling group requests eight g6.xlarge hosts (minimum, desired and maximum are all eight). The EC2 service requests eight tasks, each reserving one GPU. Check that all eight targets are healthy before starting load. ECS replaces a stopped task on an eligible host with a free GPU. Auto Scaling replaces a failed EC2 host and its replacement registers with ECS. During a rolling update ECS can stop one of eight healthy tasks first (minimum healthy percentage 87).
 
-The template defaults to `BatchProfile=b4q4` (maximum batch size 4 and queue limit 4), `QueuePolicy=lifo` and `BatchWaitMs=0`. Selecting `b2q2` sets both the batch and queue limit to 2.
+Template commit `b3f693e5` sets `BATCH_SIZE=4`, `QUEUE_LIMIT=4`, `QUEUE_POLICY=lifo` and `BATCH_WAIT_MS=0`.
 
 The task sets `BACKEND=real` and `PRECISION=fp32`. Input limits are `MAX_IMAGE_PIXELS=108000000`, `MAX_BODY_BYTES=67108864` (64 MiB) and `MAX_RECEIVING=16`. The healthy-target alarm checks whether the minimum healthy target count falls below eight for two consecutive 60-second periods.
 
 Before deployment, replace the pending entry in `exam/images.json` with the verified public image reference. Check the public manifest digest and the referenced config digest against the build record.
 
-The template sets `DET_FASTPATH=1`, `POSE_DECODE_FAST=1` and `PIPELINE_PREFETCH=0`. Disabling prefetch avoids decoding requests later evicted by LIFO. The `LogProfile` parameter sets `LOG_PROFILE` and defaults to `verbose` (10-second summaries). Select `normal` for 30-second summaries. [Deployment template](exam/template.yaml) · [Image mapping](exam/images.json)
+The template sets `DET_FASTPATH=1`, `POSE_DECODE_FAST=1` and `PIPELINE_PREFETCH=0`. Disabling prefetch avoids decoding requests later evicted by LIFO. The template sets `LOG_PROFILE=verbose` for 10-second summaries. [Deployment template](exam/template.yaml) · [Image mapping](exam/images.json)
