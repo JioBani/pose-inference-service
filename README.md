@@ -67,7 +67,7 @@ The mock engine checks JPEGs, consumes the sampled CPU time on one worker thread
 
 ## Deployment settings
 
-The internal ALB uses `round_robin` across healthy ECS tasks. The service starts with four GPU hosts, runs one task per host and scales to eight hosts at a target of 90 requests per minute per target.
+The internal ALB uses `round_robin` across healthy ECS tasks. The GPU Auto Scaling group starts empty. Once the capacity provider is associated, the service requests four tasks, each requiring one GPU. ECS initially launches two hosts, then adds capacity after warm-up. When all four targets are healthy the service is ready for load. It scales to eight tasks at a target of 90 requests per minute per target.
 
 The template defaults to `BatchProfile=b4q4` (maximum batch size 4 and queue limit 4), `QueuePolicy=lifo` and `BatchWaitMs=0`. Measure correct responses per second on one L4 for each profile. Consider `b2q2` only if B4 throughput is at most 1.05 times B2 throughput and seven times B4 throughput is below 165 correct responses/s. Both profiles use LIFO and zero batch wait by default.
 
