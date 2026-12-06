@@ -13,6 +13,7 @@ Parameters:
   ImageInference: {Type: String}
   EcsGpuAmiId: {Type: "AWS::EC2::Image::Id"}
 Resources:
+  # 보안 그룹: 명세 규칙 S01~S04, S15 충족
   AlbSg:
     Type: AWS::EC2::SecurityGroup
     Properties:
@@ -20,8 +21,10 @@ Resources:
       GroupDescription: entry - internal ALB
       VpcId: !Ref VpcId
       SecurityGroupIngress:
+        # ALB 수신: 클라이언트 보안 그룹의 80만
         - {IpProtocol: tcp, FromPort: 80, ToPort: 80, SourceSecurityGroupId: !Ref ClientSecurityGroupId}
       SecurityGroupEgress:
+        # ALB 송신: 태스크 보안 그룹의 8080만
         - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, DestinationSecurityGroupId: !Ref ServiceSg}
   ServiceSg:
     Type: AWS::EC2::SecurityGroup
@@ -30,6 +33,7 @@ Resources:
       GroupDescription: inference tasks
       VpcId: !Ref VpcId
       SecurityGroupEgress:
+        # 태스크 송신 허용 목적지는 127.0.0.1/32만
         - {IpProtocol: "-1", CidrIp: 127.0.0.1/32}
   HostSg:
     Type: AWS::EC2::SecurityGroup
@@ -38,6 +42,7 @@ Resources:
       GroupDescription: GPU hosts - AWS endpoints only
       VpcId: !Ref VpcId
       SecurityGroupEgress:
+        # 호스트 송신: 엔드포인트와 S3의 443만
         - {IpProtocol: tcp, FromPort: 443, ToPort: 443, DestinationSecurityGroupId: !Ref EndpointSecurityGroupId}
         - {IpProtocol: tcp, FromPort: 443, ToPort: 443, DestinationPrefixListId: !Ref S3PrefixListId}
   ServiceFromAlb:
@@ -47,25 +52,31 @@ Resources:
       IpProtocol: tcp
       FromPort: 8080
       ToPort: 8080
+      # 태스크 수신: ALB 보안 그룹의 8080만
       SourceSecurityGroupId: !Ref AlbSg
 
   Cluster:
     Type: AWS::ECS::Cluster
     Properties:
       ClusterName: !Sub "exam-r${RunId}-cluster"
+  # 호스트 시작 템플릿: GPU 호스트 사양 지정
   HostTemplate:
     Type: AWS::EC2::LaunchTemplate
     Properties:
       LaunchTemplateName: !Sub "exam-r${RunId}-gpu"
       LaunchTemplateData:
         ImageId: !Ref EcsGpuAmiId
+        # 호스트 유형: 기준 템플릿과 동일한 g6.xlarge
         InstanceType: g6.xlarge
         IamInstanceProfile: {Arn: !Ref InstanceProfileArn}
         SecurityGroupIds: [!Ref HostSg]
+        # IMDSv2 강제, 홉 제한 1(명세 규칙 S12)
         MetadataOptions: {HttpTokens: required, HttpPutResponseHopLimit: 1}
         BlockDeviceMappings:
           - DeviceName: /dev/xvda
+            # 호스트 디스크(EBS) 암호화: 명세 규칙 S13
             Ebs: {VolumeSize: 100, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+        # 태스크의 EC2 메타데이터 접근과 특권 컨테이너 차단(기준 값)
         UserData:
           Fn::Base64: !Sub |
             #!/bin/bash
@@ -79,6 +90,8 @@ Resources:
     Type: AWS::AutoScaling::AutoScalingGroup
     Properties:
       AutoScalingGroupName: !Sub "exam-r${RunId}-gpu"
+      # 최소, 희망, 최대 8대: 명세 GPU 상한
+      # 장애 시점을 모르므로 확장 없이 상시 운영
       MinSize: "8"
       DesiredCapacity: "8"
       MaxSize: "8"
@@ -90,6 +103,7 @@ Resources:
     Type: AWS::Logs::LogGroup
     Properties:
       LogGroupName: !Sub "/exam-run/r${RunId}/inference"
+      # 7일은 기준값 유지, O04는 보존 기간 지정
       RetentionInDays: 7
   Task:
     Type: AWS::ECS::TaskDefinition
@@ -97,6 +111,7 @@ Resources:
       Family: !Sub "exam-r${RunId}-inference"
       NetworkMode: awsvpc
       RequiresCompatibilities: [EC2]
+      # 3 vCPU, 12 GiB: 기준 템플릿 값 유지
       Cpu: "3072"
       Memory: "12288"
       ExecutionRoleArn: !Ref TaskExecutionRoleArn
@@ -104,35 +119,57 @@ Resources:
         - Name: inference
           Image: !Ref ImageInference
           Environment:
+            # 실제 모델로 추론(시험용 엔진 오사용 방지)
             - {Name: BACKEND, Value: "real"}
+            # FP32 추론: 정답 기준이 FP32 실행 결과
             - {Name: PRECISION, Value: "fp32"}
+            # 화소 상한 108 MP(12,000 × 9,000)
             - {Name: MAX_IMAGE_PIXELS, Value: "108000000"}
+            # 본문 상한 64 MiB: 108 MP JPEG 표본 수용
             - {Name: MAX_BODY_BYTES, Value: "67108864"}
+            # 동시 업로드 한도: 태스크 메모리 사용량 제한
             - {Name: MAX_RECEIVING, Value: "16"}
+            # 배치 최대 4건: 처리량과 배치 시간 절충
             - {Name: BATCH_SIZE, Value: "4"}
+            # 배치 채움 대기 없음: 저부하 시 즉시 처리
             - {Name: BATCH_WAIT_MS, Value: "0"}
+            # 최근 요청 우선: 데드라인 내 완료 요청 우선
             - {Name: QUEUE_POLICY, Value: "lifo"}
+            # 큐 4건: 배치 1개 분량만 대기하도록 제한
             - {Name: QUEUE_LIMIT, Value: "4"}
+            # 10초 요약과 느린 요청 기록: 상태 진단용
             - {Name: LOG_PROFILE, Value: "verbose"}
+            # 검출 후처리 패스트 패스(결과 동일)
             - {Name: DET_FASTPATH, Value: "1"}
+            # 관절 디코딩 패스트 패스(결과 동일)
             - {Name: POSE_DECODE_FAST, Value: "1"}
           Essential: true
+          # 비루트 실행(명세 규칙 S06), GID까지 명시
           User: "10001:10001"
+          # 컨테이너 루트 파일시스템 읽기 전용(S05)
           ReadonlyRootFilesystem: true
+          # 컨테이너 특권 모드 사용 안 함(S07)
           Privileged: false
           PortMappings: [{ContainerPort: 8080, Protocol: tcp}]
+          # 태스크당 GPU 1개(호스트 GPU 1개)
           ResourceRequirements: [{Type: GPU, Value: "1"}]
           LinuxParameters:
             InitProcessEnabled: true
+            # 컨테이너의 Linux 권한 전부 제거(S07)
             Capabilities: {Drop: [ALL]}
+            # 쓰기 공간 /dev/shm, /tmp: 기준 값 유지
             SharedMemorySize: 1024
             Tmpfs: [{ContainerPath: /tmp, Size: 2048, MountOptions: [rw, nosuid, nodev]}]
           HealthCheck:
+            # HTTP 호출 제한 3초: 명령 제한 5초 안에서 판정
             Command: [CMD-SHELL, "python -c \"import urllib.request as u; u.urlopen('http://127.0.0.1:8080/health', timeout=3)\""]
+            # 간격, 제한, 횟수: 기준 템플릿 값 유지
             Interval: 15
             Timeout: 5
             Retries: 3
+            # 시작 유예 120초: 서비스 유예와 동일
             StartPeriod: 120
+          # 컨테이너 로그를 awslogs로 수집(O04)
           LogConfiguration:
             LogDriver: awslogs
             Options:
@@ -150,21 +187,28 @@ Resources:
     Type: AWS::ElasticLoadBalancingV2::TargetGroup
     Properties:
       Name: !Sub "exam-r${RunId}-tg"
+      # 태스크 IP와 8080을 대상으로 등록
       TargetType: ip
       Protocol: HTTP
       Port: 8080
       VpcId: !Ref VpcId
+      # 준비 완료 시에만 200을 내는 경로
       HealthCheckPath: /health
+      # 간격, 응답 제한, 횟수 모두 ALB 최솟값
+      # 비정상 대상 제외에 소요되는 시간 단축
       HealthCheckIntervalSeconds: 5
       HealthCheckTimeoutSeconds: 2
       HealthyThresholdCount: 2
       UnhealthyThresholdCount: 2
       TargetGroupAttributes:
+        # 등록 해제 시 진행 중 요청 대기(기준 값)
+        # 분배 알고리즘 미지정: 기본 round_robin
         - {Key: deregistration_delay.timeout_seconds, Value: "15"}
   Listener:
     Type: AWS::ElasticLoadBalancingV2::Listener
     Properties:
       LoadBalancerArn: !Ref Alb
+      # 클라이언트 진입은 HTTP 80 하나
       Port: 80
       Protocol: HTTP
       DefaultActions:
@@ -176,11 +220,18 @@ Resources:
       ServiceName: !Sub "exam-r${RunId}-inference"
       Cluster: !Ref Cluster
       TaskDefinition: !Ref Task
+      # 태스크 8개 유지: 호스트 8대에 1개씩 배치
       DesiredCount: 8
+      # 기동 유예: 서버 기동 제한 110초보다 길게
       HealthCheckGracePeriodSeconds: 120
       LaunchType: EC2
+      # 측정은 회차마다 새 스택: 측정 중 배포 없음
       DeploymentConfiguration:
+        # 최소 정상 87%: 8개 중 7개 유지
+        # 빈 GPU가 없어 한 번에 1/8씩 교체
         MinimumHealthyPercent: 87
+        # 이전에 완료된 정상 배포가 있으면 롤백(O02)
+        # MaximumPercent 미지정: 기본값 200%
         DeploymentCircuitBreaker: {Enable: true, Rollback: true}
       NetworkConfiguration:
         AwsvpcConfiguration:
@@ -190,6 +241,8 @@ Resources:
       LoadBalancers:
         - {ContainerName: inference, ContainerPort: 8080, TargetGroupArn: !Ref Targets}
 
+  # 경보 3개(명세 규칙 O03: 2개 이상)
+  # 비정상 서버 1대 이상이면 경보(기준 값)
   UnhealthyAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
@@ -204,7 +257,9 @@ Resources:
       EvaluationPeriods: 1
       Threshold: 1
       ComparisonOperator: GreaterThanOrEqualToThreshold
+      # 결측 데이터는 정상(임계 미초과)으로 간주
       TreatMissingData: notBreaching
+  # ALB 자체 5xx 1분 50건 이상(기준 값)
   ErrorAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
@@ -219,6 +274,8 @@ Resources:
       Threshold: 50
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
+  # 정상 서버 8대 미만이 연속 2구간이면 경보
+  # 2구간: 한 구간만의 일시 감소는 제외
   HealthyCountAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
@@ -233,7 +290,9 @@ Resources:
       EvaluationPeriods: 2
       Threshold: 8
       ComparisonOperator: LessThanThreshold
+      # 평가 범위 전체 결측이면 데이터 부족 상태
       TreatMissingData: missing
+  # 운영 추세 대시보드 1개(명세 규칙 O05)
   Dashboard:
     Type: AWS::CloudWatch::Dashboard
     Properties:
