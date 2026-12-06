@@ -11,6 +11,7 @@ from pose_decode import (
     DeviceError,
     InvalidPrediction,
     ModelError,
+    SingleImageOOM,
     device_error,
     error_location,
 )
@@ -103,9 +104,7 @@ class RealBackend(ImageBackend):
             except InvalidPrediction as exc:
                 return exc
             except (ValueError, RuntimeError, cv2.error) as exc:
-                failure = ModelError(error_location(exc))
-                failure.input_pixels = image.shape[0] * image.shape[1]
-                return failure
+                return ModelError(error_location(exc))
 
         return asyncio.get_running_loop().run_in_executor(self.pool, prepare_one)
 
@@ -163,8 +162,6 @@ class RealBackend(ImageBackend):
 
     @staticmethod
     def input_pixels(image) -> int:
-        if isinstance(image, ModelError):
-            return image.input_pixels
         pixels = image.image if isinstance(image, Prepared) else image
         return pixels.shape[0] * pixels.shape[1] if pixels.ndim >= 2 else 0
 
@@ -178,7 +175,9 @@ class RealBackend(ImageBackend):
             self.failure_cause = None
             return
         for image, row in zip(images, rows, strict=True):
-            if isinstance(row, (DeviceError, ModelError)) and self.input_pixels(image) < 24_000_000:
+            if isinstance(row, SingleImageOOM) and self.input_pixels(image) >= 24_000_000:
+                continue
+            if isinstance(row, (DeviceError, ModelError)):
                 self.consecutive_errors += 1
                 # Keep the original CUDA traceback only when the supervisor will exit.
                 self.failure_cause = (

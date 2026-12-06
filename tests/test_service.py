@@ -347,7 +347,7 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         from pose_core import service_predict
 
         # A marker in each decoded JPEG selects its outcome, independent of FIFO/LIFO order.
-        ok, oom, late, model_error, large_oom, large_error, invalid = range(1, 8)
+        ok, oom, late, model_error, large_oom, large_error, invalid, driver = range(1, 9)
 
         class FailingModel(CpuModel):
             class cuda:
@@ -355,6 +355,8 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
                 empty_cache = staticmethod(lambda: None)
 
             def predict(self, images):
+                if all(im[0, 0, 0] == driver for im in images):
+                    raise RuntimeError("CUDA driver error")
                 if len(images) > 1:
                     raise MemoryError("split fixture")
                 mark = int(images[0][0, 0, 0])
@@ -366,7 +368,7 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
 
         def decode_size(body):
             image = decode(body)
-            if image is not None and image[0, 0, 0] in (large_oom, large_error):
+            if image is not None and image[0, 0, 0] in (large_oom, large_error, driver):
                 return np.broadcast_to(image[0, 0], (4000, 6000, 3))
             return image
 
@@ -394,6 +396,7 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
             model_error: 500,
             large_oom: 503,
             large_error: 500,
+            driver: 503,
             invalid: 400,
         }
         for marks, initial, streaks in (
@@ -403,7 +406,8 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
             ((late, model_error, late, late), 0, (1, 2, 3)),
             ((large_oom,), 1, (1, 1, 1)),
             ((invalid, large_oom), 1, (1, 1, 1)),
-            ((large_error, large_oom, invalid, late), 1, (1, 1, 1)),
+            ((large_error, large_oom, invalid, late), 0, (1, 2, 3)),
+            ((driver,) * 4, 0, (1, 2, 3)),
             ((invalid, invalid), 1, (1, 1, 1)),
             ((late, invalid, late), 1, (1, 1, 1)),
             ((ok, invalid, oom, late), 2, (0, 0, 0)),
