@@ -97,6 +97,8 @@ class Routes:
         span = {"start": start}
         rid = request.headers.get("X-Request-Id")
         self.metrics.received += 1
+        if self.metrics.control is not None:
+            self.metrics.control.observe()
         if not rid:
             self.metrics.http_errors["missing_request_id"] += 1
             self.metrics.finished("", 400, span)

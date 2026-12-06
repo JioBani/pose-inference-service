@@ -155,23 +155,33 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.send(client, jpeg())).status, 200)
 
     async def test_idle_worker_recovers_after_slow_sample(self):
-        client = await self.client(REQUEST_DEADLINE_MS="50", FAKE_BATCH_MS="100")
+        client = await self.client(REQUEST_DEADLINE_MS="50", BATCH_SIZE="1")
         batcher = next(
             r.handler.__self__.batcher for r in client.app.router.routes() if r.method == "POST"
         )
-        response = await self.send(client, jpeg())
-        self.assertEqual(
-            (response.status, response.headers["X-Rejection-Reason"]), (503, "deadline")
-        )
-        for _ in range(200):
-            if batcher.durations:
-                break
-            await asyncio.sleep(0.005)
-        self.assertGreater(batcher.durations[-1][1], 0.05)
-        batcher.engine.delay = 0
-        self.assertEqual((await self.send(client, jpeg())).status, 200)
-        self.assertEqual(len(batcher.durations), 2)
-        self.assertLess(batcher.durations[-1][1], 0.05)
+        loop = asyncio.get_running_loop()
+        clock = Mock(return_value=loop.time())
+        elapsed = iter((0.100, 0.001))
+
+        async def predict(bodies):
+            clock.return_value += next(elapsed)
+            return [{"ok": True} for _ in bodies]
+
+        with (
+            patch.object(loop, "time", clock),
+            patch("http_routes.monotonic", clock),
+            patch("batching.monotonic", clock),
+            patch.object(batcher.engine, "predict", side_effect=predict) as engine,
+        ):
+            response = await self.send(client, jpeg())
+            self.assertEqual(
+                (response.status, response.headers["X-Rejection-Reason"]), (503, "deadline")
+            )
+            self.assertAlmostEqual(batcher.estimate(clock()), 0.100)
+            response = await self.send(client, jpeg())
+            self.assertEqual(response.status, 200)
+            self.assertEqual(engine.await_count, 2)
+            self.assertAlmostEqual(batcher.durations[-1][1], 0.001)
 
     async def test_queued_request_rechecks_budget_before_inference(self):
         client = await self.client(REQUEST_DEADLINE_MS="135", BATCH_SIZE="1")

@@ -14,6 +14,7 @@ from engine import FakeBackend, RealBackend
 from http_routes import Routes
 from lifecycle import Lifecycle
 from metrics import Metrics
+from overload import DetectorControl, DetectorPolicy
 
 METRICS = web.AppKey("metrics", Metrics)
 
@@ -21,17 +22,25 @@ METRICS = web.AppKey("metrics", Metrics)
 def application(stream=None, capture_native: bool = False) -> web.Application:
     config = Config.from_env()
     model = ModelOptions.from_env(config.precision)
+    policy = DetectorPolicy.from_env()
+    switching = policy.enabled or bool(policy.forced)
+    if switching and config.precision != "fp32":
+        raise ValueError("adaptive and forced detector precision require PRECISION=fp32")
     if model.det_fastpath and (
-        model.sync_reduce or config.precision != "fp32" or "DET_CONFIG" in os.environ
+        model.sync_reduce or config.precision == "fp16" or "DET_CONFIG" in os.environ
     ):
-        raise ValueError("DET_FASTPATH requires reference FP32 with SYNC_REDUCE off")
-    if model.fast_decode and config.precision != "fp32":
-        raise ValueError("POSE_DECODE_FAST requires FP32")
+        raise ValueError("DET_FASTPATH requires the reference FP32 head with SYNC_REDUCE off")
+    if model.fast_decode and config.precision == "fp16":
+        raise ValueError("POSE_DECODE_FAST requires FP32 pose inference")
     if model.sync_reduce and (config.precision != "fp32" or "DET_CONFIG" in os.environ):
         raise ValueError("SYNC_REDUCE requires the reference FP32 detector")
     settings = {
         **asdict(config),
         **asdict(model),
+        "detector_policy": asdict(policy),
+        "overload_det_fp16": int(policy.enabled),
+        "force_det_precision": policy.forced or None,
+        "pose_precision": "fp16" if config.precision == "fp16" else "fp32",
         "port": integer("PORT", 8080),
         "host": os.getenv("HOST", "0.0.0.0"),
         **{
@@ -80,6 +89,10 @@ def application(stream=None, capture_native: bool = False) -> web.Application:
     prepare = engine.start_input if isinstance(engine, RealBackend) and engine.prefetch else None
     queue = Admission(config.capacity, config.deadline, config.policy, prepare, config.batch)
     metrics = Metrics(config.log_profile, config.backend, stream)
+    if isinstance(engine, RealBackend) and switching:
+        engine.control = metrics.control = DetectorControl(policy)
+        engine.on_transition = metrics.detector_transition
+        queue.on_evict = lambda: engine.control.observe(eviction=True)
     if capture_native:
         metrics.native.capture()
     batcher = Batcher(engine, queue, config.batch, config.window, metrics, config.model_timeout)

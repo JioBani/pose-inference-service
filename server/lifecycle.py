@@ -90,5 +90,7 @@ class Lifecycle:
                 with suppress(asyncio.CancelledError):
                     await task
             self.engine.close()
+            if self.metrics.transition_logs:
+                await asyncio.gather(*self.metrics.transition_logs)
             await self.metrics.event("stopped", native=self.metrics.native.snapshot(recent=True))
             self.metrics.close()

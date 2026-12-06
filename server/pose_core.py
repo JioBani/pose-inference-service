@@ -10,7 +10,15 @@ from time import monotonic
 import numpy as np
 from admission import Busy, RetryBudget
 from config import ModelOptions, flag
-from detector import batch_boxes, cpu_detector_postprocess, fast_detector, person_box, selected_box
+from detector import (
+    batch_boxes,
+    check_finite,
+    cpu_detector_postprocess,
+    fast_detector,
+    feature_precision,
+    person_box,
+    selected_box,
+)
 from pose_cli import FileBatches
 from pose_decode import (
     DeviceError,
@@ -184,15 +192,14 @@ class PoseCore:
         transforms[0].type = "mmdet.LoadImageFromNDArray"
         self.det_transform = Compose(transforms)
         self.sync_reduce = options.sync_reduce
-        if precision != "fp32":
-            extract = self.detector.extract_feat
-
-            def mixed_features(inputs):
-                with torch.autocast("cuda", dtype=torch.float16):
-                    features = extract(inputs)
-                return tuple(level.float() for level in features)
-
-            self.detector.extract_feat = mixed_features
+        self.adaptive_half = False
+        switchable = flag("OVERLOAD_DET_FP16") or os.getenv("FORCE_DET_PRECISION") == "fp16"
+        if switchable or precision != "fp32":
+            self.detector.extract_feat = feature_precision(
+                self.detector.extract_feat,
+                lambda: precision != "fp32" or self.adaptive_half,
+                lambda: self.adaptive_half,
+            )
         self.pose = init_model(
             os.getenv("POSE_CONFIG", pose_config),
             os.getenv(
@@ -206,12 +213,30 @@ class PoseCore:
         self.configure(
             options, precision, os.getenv("DET_CONFIG", str(det_config)) == str(det_config)
         )
+        if switchable:
+            head = self.detector.bbox_head
+            predict_by_feat = head.predict_by_feat
+
+            def guarded_head(scores, distances, **kwargs):
+                if self.adaptive_half:
+                    check_finite((*scores, *distances))
+                return predict_by_feat(scores, distances, **kwargs)
+
+            head.predict_by_feat = guarded_head
+            decode_pose = self.pose.head.decode
+
+            def guarded_decode(outputs):
+                if self.adaptive_half:
+                    check_finite(outputs)
+                return decode_pose(outputs)
+
+            self.pose.head.decode = guarded_decode
 
     def configure(self, options: ModelOptions, precision: str, reference_detector: bool) -> None:
         self.fastpath_audit: list[dict] = []
         if options.det_fastpath:
-            if self.sync_reduce or precision != "fp32" or not reference_detector:
-                raise ValueError("DET_FASTPATH requires reference FP32 with SYNC_REDUCE off")
+            if self.sync_reduce or precision == "fp16" or not reference_detector:
+                raise ValueError("DET_FASTPATH requires a reference detector with FP32 head")
             head = self.detector.bbox_head
             head.predict_by_feat = fast_detector(head, options.compare_boxes, self.fastpath_audit)
         if self.sync_reduce:
@@ -221,8 +246,8 @@ class PoseCore:
             head.predict_by_feat = cpu_detector_postprocess(head.predict_by_feat)
             self.pose.head.decode = batch_decode(self.pose.head.decode)
         if options.fast_decode:
-            if precision != "fp32":
-                raise ValueError("POSE_DECODE_FAST requires FP32")
+            if precision == "fp16":
+                raise ValueError("POSE_DECODE_FAST requires FP32 pose inference")
             self.pose.head.decode = fast_pose_decode(self.pose.head.decoder)
         if options.layout in {"det", "both"}:
             use_channels_last(self.detector)

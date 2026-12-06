@@ -32,6 +32,29 @@ class Metrics:
         self.sizes: list[int] = []
         self.errors = 0
         self.last_error: str | None = None
+        self.control = None
+        self.transition_logs = set()
+        self.transition_order = asyncio.Lock()
+
+    def detector_transition(self, mode, reason, sticky, capacity):
+        changed = time.time()
+        signal = self.control.signal(self.control.changed) if self.control else {}
+
+        async def emit():
+            async with self.transition_order:
+                await self.event(
+                    "detector_precision",
+                    unix_s=changed,
+                    mode=mode,
+                    reason=reason,
+                    sticky=sticky,
+                    fp32_capacity_rps=capacity,
+                    **signal,
+                )
+
+        task = asyncio.create_task(emit())
+        self.transition_logs.add(task)
+        task.add_done_callback(self.transition_logs.discard)
 
     async def event(self, event: str, **fields) -> None:
         # All emitters share one rolling window, including shutdown and startup errors.
