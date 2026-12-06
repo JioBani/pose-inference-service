@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: Internal ALB and request-scaled GPU inference service
+Description: Internal ALB and fixed eight-host GPU inference service
 
 Parameters:
   VpcId: {Type: "AWS::EC2::VPC::Id"}
@@ -12,7 +12,6 @@ Parameters:
   InstanceProfileArn: {Type: String}
   ImageInference: {Type: String}
   EcsGpuAmiId: {Type: "AWS::EC2::Image::Id"}
-  MinTasks: {Type: Number, Default: 4, AllowedValues: [1, 2, 3, 4]}
   BatchProfile:
     Type: String
     Default: b4q4
@@ -24,8 +23,6 @@ Parameters:
   DetFastpath: {Type: String, Default: "1", AllowedValues: ["0", "1"]}
   PoseDecodeFast: {Type: String, Default: "1", AllowedValues: ["0", "1"]}
   PipelinePrefetch: {Type: String, Default: "0", AllowedValues: ["0", "1"]}
-  MaxTasks: {Type: Number, Default: 8, AllowedValues: [4, 6, 8]}
-  RequestsPerMinutePerTarget: {Type: Number, Default: 90, MinValue: 1}
 
 Mappings:
   BatchProfiles:
@@ -92,7 +89,7 @@ Resources:
           Fn::Base64: !Sub |
             #!/bin/bash
             cat >> /etc/ecs/ecs.config <<EOF
-            ECS_CLUSTER=exam-r${RunId}-cluster
+            ECS_CLUSTER=${Cluster}
             ECS_ENABLE_GPU_SUPPORT=true
             ECS_AWSVPC_BLOCK_IMDS=true
             ECS_DISABLE_PRIVILEGED=true
@@ -101,30 +98,13 @@ Resources:
     Type: AWS::AutoScaling::AutoScalingGroup
     Properties:
       AutoScalingGroupName: !Sub "exam-r${RunId}-gpu"
-      MinSize: "0"
-      DesiredCapacity: "0"
-      MaxSize: !Ref MaxTasks
+      MinSize: "8"
+      DesiredCapacity: "8"
+      MaxSize: "8"
       VPCZoneIdentifier: !Ref SubnetIds
       LaunchTemplate:
         LaunchTemplateId: !Ref HostTemplate
         Version: !GetAtt HostTemplate.LatestVersionNumber
-  HostCapacity:
-    Type: AWS::ECS::CapacityProvider
-    Properties:
-      Name: !Sub "exam-r${RunId}-gpu"
-      AutoScalingGroupProvider:
-        AutoScalingGroupArn: !GetAtt HostGroup.AutoScalingGroupARN
-        ManagedDraining: ENABLED
-        ManagedTerminationProtection: DISABLED
-        ManagedScaling: {Status: ENABLED, TargetCapacity: 100, MinimumScalingStepSize: 1, MaximumScalingStepSize: !Ref MaxTasks}
-  ClusterCapacity:
-    Type: AWS::ECS::ClusterCapacityProviderAssociations
-    Properties:
-      Cluster: !Ref Cluster
-      CapacityProviders: [!Ref HostCapacity]
-      DefaultCapacityProviderStrategy:
-        - {CapacityProvider: !Ref HostCapacity, Base: !Ref MinTasks, Weight: 1}
-
   Logs:
     Type: AWS::Logs::LogGroup
     Properties:
@@ -215,17 +195,16 @@ Resources:
         - {Type: forward, TargetGroupArn: !Ref Targets}
   Service:
     Type: AWS::ECS::Service
-    DependsOn: [Listener, ClusterCapacity, ServiceFromAlb]
+    DependsOn: [Listener, HostGroup, ServiceFromAlb]
     Properties:
       ServiceName: !Sub "exam-r${RunId}-inference"
       Cluster: !Ref Cluster
       TaskDefinition: !Ref Task
-      DesiredCount: !Ref MinTasks
+      DesiredCount: 8
       HealthCheckGracePeriodSeconds: 120
-      CapacityProviderStrategy:
-        - {CapacityProvider: !Ref HostCapacity, Base: !Ref MinTasks, Weight: 1}
+      LaunchType: EC2
       DeploymentConfiguration:
-        MinimumHealthyPercent: 100
+        MinimumHealthyPercent: 87
         MaximumPercent: 200
         DeploymentCircuitBreaker: {Enable: true, Rollback: true}
       NetworkConfiguration:
@@ -235,28 +214,6 @@ Resources:
           AssignPublicIp: DISABLED
       LoadBalancers:
         - {ContainerName: inference, ContainerPort: 8080, TargetGroupArn: !Ref Targets}
-
-  Scaling:
-    Type: AWS::ApplicationAutoScaling::ScalableTarget
-    Properties:
-      ServiceNamespace: ecs
-      ScalableDimension: ecs:service:DesiredCount
-      ResourceId: !Sub "service/${Cluster}/${Service.Name}"
-      MinCapacity: !Ref MinTasks
-      MaxCapacity: !Ref MaxTasks
-  ScalingPolicy:
-    Type: AWS::ApplicationAutoScaling::ScalingPolicy
-    Properties:
-      PolicyName: requests-per-target
-      PolicyType: TargetTrackingScaling
-      ScalingTargetId: !Ref Scaling
-      TargetTrackingScalingPolicyConfiguration:
-        TargetValue: !Ref RequestsPerMinutePerTarget
-        ScaleOutCooldown: 30
-        ScaleInCooldown: 120
-        PredefinedMetricSpecification:
-          PredefinedMetricType: ALBRequestCountPerTarget
-          ResourceLabel: !Sub "${Alb.LoadBalancerFullName}/${Targets.TargetGroupFullName}"
 
   UnhealthyAlarm:
     Type: AWS::CloudWatch::Alarm

@@ -69,7 +69,7 @@ The `X-Backend` header on `/health` and the `backend` field on periodic summarie
 
 ## Deployment settings
 
-The internal ALB uses `round_robin` across healthy ECS tasks. The GPU Auto Scaling group starts empty. Once the capacity provider is associated, the service requests four tasks, each requiring one GPU. ECS initially launches two hosts, then adds capacity after warm-up. When all four targets are healthy the service is ready for load. It scales to eight tasks at a target of 90 requests per minute per target.
+The internal ALB uses `round_robin` across eight ECS tasks. At stack creation the Auto Scaling group requests eight g6.xlarge hosts (minimum, desired and maximum are all eight). The EC2 service requests eight tasks, each reserving one GPU. Check that all eight targets are healthy before starting load. ECS replaces a stopped task on an eligible host with a free GPU. Auto Scaling replaces a failed EC2 host and its replacement registers with ECS. During a rolling update ECS can stop one of eight healthy tasks first (minimum healthy percentage 87).
 
 The template defaults to `BatchProfile=b4q4` (maximum batch size 4 and queue limit 4), `QueuePolicy=lifo` and `BatchWaitMs=0`. Measure correct responses per second on one L4 for each profile. Consider `b2q2` only if B4 throughput is at most 1.05 times B2 throughput and seven times B4 throughput is below 165 correct responses/s. Both profiles use LIFO and zero batch wait by default.
 
