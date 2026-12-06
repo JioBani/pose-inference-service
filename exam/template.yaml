@@ -143,6 +143,10 @@ Resources:
         - Name: inference
           Image: !Ref ImageInference
           Environment:
+            - {Name: BACKEND, Value: "real"}
+            - {Name: MAX_IMAGE_PIXELS, Value: "108000000"}
+            - {Name: MAX_BODY_BYTES, Value: "67108864"}
+            - {Name: MAX_RECEIVING, Value: "16"}
             - {Name: BATCH_SIZE, Value: !FindInMap [BatchProfiles, !Ref BatchProfile, Size]}
             - {Name: BATCH_WAIT_MS, Value: !Ref BatchWaitMs}
             - {Name: QUEUE_POLICY, Value: !Ref QueuePolicy}
