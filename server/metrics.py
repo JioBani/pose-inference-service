@@ -10,12 +10,13 @@ from telemetry import Resources, identity
 
 
 class Metrics:
-    def __init__(self, profile: str = "normal", use_gpu: bool = False, stream=None):
+    def __init__(self, profile: str = "normal", backend: str = "fake", stream=None):
         self.native = NativeLog()
+        self.backend = backend
         self.profile = profile
         self.identity = identity()
         self.stream = stream if stream is not None else sys.stdout
-        self.resources = Resources(use_gpu)
+        self.resources = Resources(backend == "real")
         self.emitted: deque = deque()
         self.slow: list = []
         self.stages = defaultdict(list)
@@ -75,6 +76,7 @@ class Metrics:
         )
         row = dict(
             target=self.identity["target"],
+            backend=self.backend,
             end_unix=time.time(),
             received=self.received,
             success=len(self.latencies),

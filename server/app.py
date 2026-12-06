@@ -76,7 +76,7 @@ def application(stream=None, capture_native: bool = False) -> web.Application:
         )
     prepare = engine.start_input if isinstance(engine, RealBackend) and engine.prefetch else None
     queue = Admission(config.capacity, config.deadline, config.policy, prepare, config.batch)
-    metrics = Metrics(config.log_profile, config.backend == "real", stream)
+    metrics = Metrics(config.log_profile, config.backend, stream)
     if capture_native:
         metrics.native.capture()
     batcher = Batcher(engine, queue, config.batch, config.window, metrics, config.model_timeout)

@@ -327,6 +327,12 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
 
 
 class LoggingTests(unittest.TestCase):
+    def test_engine_identity_in_both_summary_profiles(self):
+        for profile in ("verbose", "normal"):
+            for backend in ("fake", "real", "mock"):
+                with patch("metrics.Resources"):
+                    self.assertEqual(Metrics(profile, backend).summary(0)["backend"], backend)
+
     def test_rate_profiles_and_native_dump(self):
         sink = io.StringIO()
         metrics = Metrics("verbose", stream=sink)
