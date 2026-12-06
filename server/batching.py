@@ -6,6 +6,7 @@ from time import monotonic
 from admission import Admission, Busy
 from engine import Engine, FatalInferenceError
 from metrics import Metrics
+from pose_decode import SingleImageOOM
 from timing import stages
 
 
@@ -123,11 +124,12 @@ class Batcher:
             finally:
                 self.active = False
                 stages.reset(token)
-                for key, ms in sample.items():
-                    self.metrics.stages[key].append(ms)
-                for job in jobs.values():
-                    if job.span is not None:
-                        job.span.update(sample)
+            # On timeout the executor may still own and mutate this sample.
+            for key, ms in sample.items():
+                self.metrics.stages[key].append(ms)
+            for job in jobs.values():
+                if job.span is not None:
+                    job.span.update(sample)
             if len(predictions) != len(jobs):
                 raise RuntimeError("model returned a different number of predictions")
         except Exception as exc:
@@ -146,6 +148,11 @@ class Batcher:
                 self.durations.append((end, end - start))
             for reply, prediction in zip(jobs, predictions, strict=True):
                 if not reply.done():
-                    reply.set_result(prediction)
+                    if isinstance(prediction, SingleImageOOM):
+                        reply.set_exception(Busy("backend_error"))
+                    else:
+                        reply.set_result(prediction)
             if getattr(self.engine, "fatal_model_error", False):
-                raise FatalInferenceError("consecutive internal model errors")
+                raise FatalInferenceError(
+                    "consecutive model failures"
+                ) from self.engine.failure_cause

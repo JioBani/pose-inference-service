@@ -6,7 +6,7 @@ from typing import Protocol
 
 import numpy as np
 from config import flag
-from pose_decode import InvalidPrediction, ModelError
+from pose_decode import InvalidPrediction, ModelError, SingleImageOOM, error_location
 from preprocess import cv2, decode
 from timing import active_stage
 
@@ -69,6 +69,7 @@ class RealBackend(ImageBackend):
         self.error_limit = error_limit
         self.timeout = timeout
         self.consecutive_errors = 0
+        self.failure_cause = None
 
     def load(self):
         from pose_core import PoseCore
@@ -95,7 +96,7 @@ class RealBackend(ImageBackend):
             except InvalidPrediction as exc:
                 return exc
             except (ValueError, RuntimeError, cv2.error) as exc:
-                return ModelError(str(exc))
+                return ModelError(error_location(exc))
 
         return asyncio.get_running_loop().run_in_executor(self.pool, prepare_one)
 
@@ -106,7 +107,7 @@ class RealBackend(ImageBackend):
             raise FatalInferenceError("inference timeout") from exc
 
     async def _predict(self, bodies: list) -> list:
-        from pose_core import BatchTooLarge, Prepared, service_predict
+        from pose_core import Prepared, service_predict
 
         with active_stage("decode"):
             if self.prefetch:
@@ -127,10 +128,6 @@ class RealBackend(ImageBackend):
                 [images[i] for i in valid],
                 self.core.cuda,
             )
-            if len(predictions) != len(valid):
-                raise ModelError("model batch size mismatch")
-        except BatchTooLarge:
-            raise
         except (
             RuntimeError,
             ValueError,
@@ -147,7 +144,7 @@ class RealBackend(ImageBackend):
                 if self.consecutive_errors >= self.error_limit:
                     raise FatalInferenceError("consecutive device failures") from exc
                 raise
-            predictions = [ModelError(str(exc))] * len(valid)
+            predictions = [ModelError(error_location(exc))] * len(valid)
         for index, prediction in zip(valid, predictions, strict=True):
             images[index] = prediction
         return self.check_rows(images)
@@ -157,10 +154,15 @@ class RealBackend(ImageBackend):
         return self.consecutive_errors >= self.error_limit
 
     def check_rows(self, images: list) -> list:
-        if any(isinstance(row, ModelError) for row in images):
+        failure = next(
+            (row for row in images if isinstance(row, (SingleImageOOM, ModelError))), None
+        )
+        if failure is not None:
             self.consecutive_errors += 1
+            self.failure_cause = failure
         elif any(isinstance(row, dict) for row in images):
             self.consecutive_errors = 0
+            self.failure_cause = None
         return images
 
     def close(self) -> None:

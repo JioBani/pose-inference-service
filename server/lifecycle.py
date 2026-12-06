@@ -1,6 +1,7 @@
 import asyncio
 import os
 import threading
+import traceback
 from contextlib import suppress
 from time import monotonic
 
@@ -9,6 +10,21 @@ from batching import Batcher
 from config import Config
 from engine import Engine
 from metrics import Metrics
+
+
+def failure_trace(exc: BaseException) -> list[dict]:
+    chain = []
+    while exc is not None and len(chain) < 3:
+        frames = traceback.extract_tb(exc.__traceback__, limit=-6)
+        chain.append(
+            dict(
+                type=type(exc).__name__,
+                detail=str(exc)[:256],
+                frames=[f"{frame.filename}:{frame.lineno} {frame.name}" for frame in frames],
+            )
+        )
+        exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
+    return chain
 
 
 class Lifecycle:
@@ -42,15 +58,18 @@ class Lifecycle:
             await self.batcher.run()
         except Exception as exc:
             self.batcher.state = "failed"
-            self.metrics.event(
-                "fail_stop",
-                health=503,
-                cause=type(exc).__name__,
-                detail=str(exc)[:160],
-                native=self.metrics.native.snapshot(recent=True),
-            )
-            # A stuck native model call cannot participate in graceful interpreter shutdown.
-            threading.Timer(1, os._exit, args=(1,)).start()
+            try:
+                self.metrics.event(
+                    "fail_stop",
+                    health=503,
+                    cause=type(exc).__name__,
+                    detail=str(exc)[:160],
+                    trace=failure_trace(exc),
+                    native=self.metrics.native.snapshot(recent=True),
+                )
+            finally:
+                # A stuck native call cannot participate in graceful interpreter shutdown.
+                threading.Timer(1, os._exit, args=(1,)).start()
 
     async def drain(self, app: web.Application) -> None:
         self.batcher.state = "draining"

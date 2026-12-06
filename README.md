@@ -23,7 +23,7 @@ docker run --rm --network none --read-only --tmpfs /tmp --user 10001:10001 --cap
 ruff check . && ruff format --check .
 ```
 
-The CPU suite sends JPEGs over HTTP and checks IDs, coordinates, admission limits, deadlines and model failures with a deterministic model.
+The CPU suite sends JPEGs over HTTP and checks IDs, coordinates, admission limits, deadlines and model failures with a deterministic model. For standalone CPU HTTP tests, build `server/Dockerfile` and run with `BACKEND=fake`.
 
 ## HTTP API
 
@@ -44,9 +44,7 @@ A 200 response contains the same ID in `request_id`, 133 image-space `[x, y]` pa
 |---|---|---|
 | `HOST`, `PORT` | `0.0.0.0`, `8080` | HTTP listen address and port |
 | `BACKEND`, `PRECISION` | `real`, `fp32` | The GPU backend supports `fp32`, `det_fp16` and `fp16`. Selecting `BACKEND=fake` explicitly produces synthetic responses and a startup warning. |
-| `ENGINE` | Unset | Select `real` explicitly or inherit `BACKEND`. The optional test image adds the `mock` engine. Selecting `mock` in the production image exits with configuration error 2. |
-| `MOCK_TIMING_PROFILE`, `MOCK_SCENARIO` | `/mock/timing-profile.json`, `representative` | In mock mode, mount a version 1 timing profile read-only. Select `local`, `pessimistic`, `representative` or `optimistic`. Batch sizes 1–4 and precisions FP32/FP16 are supported. |
-| `MOCK_STARTUP_MS`, `MOCK_SLOWDOWN_FILE`, `MOCK_WRONG_PROB` | 0, unset, profile value | Simulated warm-up delay, optional file containing a positive duration multiplier reread each batch, and residual error probability for images outside the profile’s explicit error list. |
+| `ENGINE` | Unset | Leave unset to use `BACKEND`. An explicit `ENGINE=real` takes precedence. `ENGINE=mock` requires a separate test extension and exits with configuration error 2 in this image. |
 | `CUDNN_BENCHMARK`, `CHANNELS_LAST` | `0`, `off` | Set the first to `1` for cuDNN convolution autotuning. Set the second to `det`, `pose` or `both` for channels-last model weights and inputs. Either option can change keypoint values. |
 | `BATCH_SIZE`, `BATCH_WAIT_MS` | 4, 0 ms | Maximum batch size and batching delay |
 | `QUEUE_POLICY`, `QUEUE_LIMIT`, `QUEUE_TIMEOUT_MS` | `lifo`, 4, 500 ms | Queue order (`fifo` or `lifo`), maximum pending jobs and queue deadline |
@@ -63,7 +61,7 @@ Both budgets match the ten-second client limit so a slow upload can still succee
 
 The service accepts JPEGs up to 64 MiB and 108 megapixels. At default concurrency, 16 uploads, four queued bodies and four in-flight bodies can hold 1.5 GiB of encoded content. Decode runs on at most four images simultaneously. LIFO requires the queue limit to be at least the batch size.
 
-The mock engine checks JPEGs, consumes the sampled CPU time on one worker thread and sleeps for simulated GPU work. It returns 133 pairs and triples of zeros for a successful synthetic prediction. An injected prediction error sets each x coordinate to 100. An optional `X-Mock-Image-Key` request header selects a profile key. Its default is the SHA-256 hex digest of the JPEG, so repeated images receive consistent predictions across replicas. The `loop_lag_ms.p99` log field is the 99th percentile of event-loop delay samples in that summary window.
+On CUDA OOM the worker halves the failing group down to individual images under the original batch watchdog. Successful rows keep their predictions. A single-image OOM returns 503 with reason `backend_error` for that request. A batch containing one or more such failures counts once toward `MODEL_ERROR_LIMIT`, including mixed-success batches. A clean inference batch resets the streak.
 
 The `X-Backend` header on `/health` and the `backend` field on periodic summaries identify the active engine.
 
@@ -71,8 +69,8 @@ The `X-Backend` header on `/health` and the `backend` field on periodic summarie
 
 The internal ALB uses `round_robin` across healthy ECS tasks. The GPU Auto Scaling group starts empty. Once the capacity provider is associated, the service requests four tasks, each requiring one GPU. ECS initially launches two hosts, then adds capacity after warm-up. When all four targets are healthy the service is ready for load. It scales to eight tasks at a target of 90 requests per minute per target.
 
-The template defaults to `BatchProfile=b4q4` (maximum batch size 4 and queue limit 4), `QueuePolicy=lifo` and `BatchWaitMs=0`. Measure correct responses per second on one L4 for each profile. Consider `b2q2` only if B4 throughput is at most 1.05 times B2 throughput and seven times B4 throughput is below 165 correct responses/s. Both profiles use LIFO and zero batch wait by default.
+The template defaults to `BatchProfile=b4q4` (maximum batch size 4 and queue limit 4), `QueuePolicy=lifo` and `BatchWaitMs=0`. Selecting `b2q2` sets both the batch and queue limit to 2.
 
 The task explicitly sets `BACKEND=real`, `MAX_IMAGE_PIXELS=108000000`, `MAX_BODY_BYTES=67108864` (64 MiB), and `MAX_RECEIVING=16`. For a rebuilt image, compare the public manifest digest with the build manifest digest and its config descriptor digest with the build config digest. Record the verified manifest digest in `exam/images.json`.
 
-The template sets `DET_FASTPATH=1`, `POSE_DECODE_FAST=1` and `PIPELINE_PREFETCH=0`. Disabling prefetch avoids decoding requests later evicted by LIFO. At 750 requests/s, one RTX 2060 retained 97.71% of its correct-response throughput at 208 requests/s. The `LogProfile` parameter sets `LOG_PROFILE` and defaults to `verbose` (10-second summaries). Select `normal` for 30-second summaries. [Deployment template](exam/template.yaml) · [Image mapping](exam/images.json)
+The template sets `DET_FASTPATH=1`, `POSE_DECODE_FAST=1` and `PIPELINE_PREFETCH=0`. Disabling prefetch avoids decoding requests later evicted by LIFO. The `LogProfile` parameter sets `LOG_PROFILE` and defaults to `verbose` (10-second summaries). Select `normal` for 30-second summaries. [Deployment template](exam/template.yaml) · [Image mapping](exam/images.json)

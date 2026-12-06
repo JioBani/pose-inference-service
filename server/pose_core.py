@@ -10,7 +10,14 @@ import numpy as np
 from config import ModelOptions, flag
 from detector import batch_boxes, cpu_detector_postprocess, fast_detector, person_box, selected_box
 from pose_cli import FileBatches
-from pose_decode import batch_decode, coordinates, fast_pose_decode, pose_row
+from pose_decode import (
+    SingleImageOOM,
+    batch_decode,
+    coordinates,
+    error_location,
+    fast_pose_decode,
+    pose_row,
+)
 from preprocess import Prepared
 from timing import active_stage
 
@@ -26,7 +33,6 @@ __all__ = [
     "coordinates",
     "fast_pose_decode",
     "FileBatches",
-    "BatchTooLarge",
     "service_predict",
     "stage",
     "main",
@@ -35,33 +41,25 @@ __all__ = [
 PRECISIONS = ("fp32", "det_fp16", "fp16")
 
 
-class BatchTooLarge(RuntimeError):
-    """A multi-image allocation still failed after one split."""
-
-
 def service_predict(predict, images, cuda):
-    # Release exception frames (and their live tensors) before empty_cache.
+    if not images:
+        return []
     try:
-        return predict(images)
-    except cuda.OutOfMemoryError:
-        pass
+        rows = predict(images)
+        if len(rows) != len(images):
+            raise ValueError("model batch size mismatch")
+        return rows
+    except cuda.OutOfMemoryError as exc:
+        if len(images) == 1:
+            failure = SingleImageOOM(error_location(exc))
+    # Drop the traceback's tensor references before freeing the cache or retrying.
     cuda.empty_cache()
     if len(images) == 1:
-        raise cuda.OutOfMemoryError("single-image inference exhausted CUDA memory")
+        return [failure]
     cut = len(images) // 2
-    results = []
-    for part in (images[:cut], images[cut:]):
-        try:
-            results.extend(predict(part))
-        except cuda.OutOfMemoryError:
-            pass
-        else:
-            continue
-        cuda.empty_cache()
-        if len(part) == 1:
-            raise cuda.OutOfMemoryError("single-image retry exhausted CUDA memory")
-        raise BatchTooLarge("split batch exhausted CUDA memory")
-    return results
+    return service_predict(predict, images[:cut], cuda) + service_predict(
+        predict, images[cut:], cuda
+    )
 
 
 def use_channels_last(model):
