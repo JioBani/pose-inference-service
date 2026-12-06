@@ -124,6 +124,7 @@ Resources:
           Image: !Ref ImageInference
           Environment:
             - {Name: BACKEND, Value: "real"}
+            - {Name: PRECISION, Value: "fp32"}
             - {Name: MAX_IMAGE_PIXELS, Value: "108000000"}
             - {Name: MAX_BODY_BYTES, Value: "67108864"}
             - {Name: MAX_RECEIVING, Value: "16"}
@@ -244,6 +245,21 @@ Resources:
       Threshold: 50
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
+  HealthyCountAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "exam-r${RunId}-healthy-count"
+      Namespace: AWS/ApplicationELB
+      MetricName: HealthyHostCount
+      Dimensions:
+        - {Name: LoadBalancer, Value: !GetAtt Alb.LoadBalancerFullName}
+        - {Name: TargetGroup, Value: !GetAtt Targets.TargetGroupFullName}
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 8
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: missing
   Dashboard:
     Type: AWS::CloudWatch::Dashboard
     Properties:
@@ -256,7 +272,7 @@ Resources:
                         ["AWS/ApplicationELB", "HTTPCode_Target_5XX_Count", "TargetGroup", "${Targets.TargetGroupFullName}", "LoadBalancer", "${Alb.LoadBalancerFullName}"]]}},
           {"type": "metric", "width": 12, "height": 6, "properties": {"region": "${AWS::Region}", "title": "응답 시간 p95", "stat": "p95", "period": 60,
             "metrics": [["AWS/ApplicationELB", "TargetResponseTime", "LoadBalancer", "${Alb.LoadBalancerFullName}"]]}},
-          {"type": "metric", "width": 12, "height": 6, "properties": {"region": "${AWS::Region}", "title": "Healthy targets", "stat": "Minimum", "period": 60, "metrics": [["AWS/ApplicationELB", "HealthyHostCount", "TargetGroup", "${Targets.TargetGroupFullName}", "LoadBalancer", "${Alb.LoadBalancerFullName}"]]}}
+          {"type": "metric", "width": 12, "height": 6, "properties": {"region": "${AWS::Region}", "title": "정상 대상 수", "stat": "Minimum", "period": 60, "metrics": [["AWS/ApplicationELB", "HealthyHostCount", "TargetGroup", "${Targets.TargetGroupFullName}", "LoadBalancer", "${Alb.LoadBalancerFullName}"]]}}
         ]}
 
 Outputs:
