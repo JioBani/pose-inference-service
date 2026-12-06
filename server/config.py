@@ -1,10 +1,15 @@
 import os
 from dataclasses import dataclass
 
+MAX_PIXELS = 108_000_000
+
 
 def integer(name: str, default: int, minimum: int = 1) -> int:
-    value = int(os.getenv(name, str(default)))
-    if value < minimum:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except ValueError:
+        raise ValueError(f"{name} must be an integer") from None
+    if not minimum <= value <= 2**63 - 1:
         raise ValueError(name)
     return value
 
@@ -16,8 +21,8 @@ def choice(name: str, default: str, allowed: tuple[str, ...]) -> str:
     return value
 
 
-def flag(name: str) -> bool:
-    value = os.getenv(name, "0").lower()
+def flag(name: str, default: bool = False) -> bool:
+    value = os.getenv(name, "1" if default else "0").lower()
     if value not in ("0", "1", "false", "true"):
         raise ValueError(name)
     return value in ("1", "true")
@@ -34,6 +39,7 @@ class Config:
     deadline: float
     policy: str
     receiving: int
+    pixels: int
     body_bytes: int
     log_profile: str
     request_deadline: float
@@ -44,20 +50,20 @@ class Config:
 
     @classmethod
     def from_env(cls) -> "Config":
-        integer("MAX_IMAGE_PIXELS", 16000000)
-        return cls(
+        config = cls(
             backend=choice("ENGINE", "real", ("real", "mock"))
             if "ENGINE" in os.environ
-            else choice("BACKEND", "fake", ("real", "fake")),
+            else choice("BACKEND", "real", ("real", "fake")),
             precision=choice("PRECISION", "fp32", ("fp32", "det_fp16", "fp16")),
             threads=integer("CPU_THREADS", 4),
             batch=integer("BATCH_SIZE", 4),
-            window=integer("BATCH_WAIT_MS", 4, 0) / 1000,
-            capacity=integer("QUEUE_LIMIT", 64),
+            window=integer("BATCH_WAIT_MS", 0, 0) / 1000,
+            capacity=integer("QUEUE_LIMIT", 4),
             deadline=integer("QUEUE_TIMEOUT_MS", 500) / 1000,
-            policy=choice("QUEUE_POLICY", "fifo", ("fifo", "lifo")),
+            policy=choice("QUEUE_POLICY", "lifo", ("fifo", "lifo")),
             receiving=integer("MAX_RECEIVING", 16),
-            body_bytes=integer("MAX_BODY_BYTES", 16 * 1024**2),
+            pixels=integer("MAX_IMAGE_PIXELS", MAX_PIXELS),
+            body_bytes=integer("MAX_BODY_BYTES", 64 * 1024**2),
             log_profile=choice("LOG_PROFILE", "verbose", ("verbose", "normal")),
             request_deadline=integer("REQUEST_DEADLINE_MS", 10000) / 1000,
             receive_timeout=integer("RECEIVE_TIMEOUT_MS", 10000) / 1000,
@@ -65,6 +71,10 @@ class Config:
             startup_timeout=integer("STARTUP_TIMEOUT_MS", 110000) / 1000,
             error_limit=integer("MODEL_ERROR_LIMIT", 3),
         )
+
+        if config.policy == "lifo" and config.batch > config.capacity:
+            raise ValueError("LIFO requires BATCH_SIZE <= QUEUE_LIMIT")
+        return config
 
 
 @dataclass(frozen=True)
@@ -76,14 +86,17 @@ class ModelOptions:
     sync_reduce: bool
 
     @classmethod
-    def from_env(cls) -> "ModelOptions":
+    def from_env(cls, precision: str = "fp32") -> "ModelOptions":
         layout = os.getenv("CHANNELS_LAST", "off").lower()
         if layout not in ("off", "det", "pose", "both"):
             raise ValueError("CHANNELS_LAST")
         return cls(
             layout,
-            flag("DET_FASTPATH"),
+            flag(
+                "DET_FASTPATH",
+                precision == "fp32" and not flag("SYNC_REDUCE") and "DET_CONFIG" not in os.environ,
+            ),
             flag("DET_FASTPATH_COMPARE"),
-            flag("POSE_DECODE_FAST"),
+            flag("POSE_DECODE_FAST", precision == "fp32"),
             flag("SYNC_REDUCE"),
         )

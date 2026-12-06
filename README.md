@@ -43,25 +43,25 @@ A 200 response contains the same ID in `request_id`, 133 image-space `[x, y]` pa
 | Environment variable | GPU image default | Effect |
 |---|---|---|
 | `HOST`, `PORT` | `0.0.0.0`, `8080` | HTTP listen address and port |
-| `BACKEND`, `PRECISION` | `real`, `fp32` | The GPU backend supports `fp32`, `det_fp16` and `fp16`. The CPU development image uses `fake` for synthetic responses. |
+| `BACKEND`, `PRECISION` | `real`, `fp32` | The GPU backend supports `fp32`, `det_fp16` and `fp16`. Selecting `BACKEND=fake` explicitly produces synthetic responses and a startup warning. |
 | `ENGINE` | Unset | Select `real` explicitly or inherit `BACKEND`. The optional test image adds the `mock` engine. Selecting `mock` in the production image exits with configuration error 2. |
 | `MOCK_TIMING_PROFILE`, `MOCK_SCENARIO` | `/mock/timing-profile.json`, `representative` | In mock mode, mount a version 1 timing profile read-only. Select `local`, `pessimistic`, `representative` or `optimistic`. Batch sizes 1–4 and precisions FP32/FP16 are supported. |
 | `MOCK_STARTUP_MS`, `MOCK_SLOWDOWN_FILE`, `MOCK_WRONG_PROB` | 0, unset, profile value | Simulated warm-up delay, optional file containing a positive duration multiplier reread each batch, and residual error probability for images outside the profile’s explicit error list. |
 | `CUDNN_BENCHMARK`, `CHANNELS_LAST` | `0`, `off` | Set the first to `1` for cuDNN convolution autotuning. Set the second to `det`, `pose` or `both` for channels-last model weights and inputs. Either option can change keypoint values. |
-| `BATCH_SIZE`, `BATCH_WAIT_MS` | 4, 4 ms | Maximum batch size and batching delay |
-| `QUEUE_POLICY`, `QUEUE_LIMIT`, `QUEUE_TIMEOUT_MS` | `fifo`, 64, 500 ms | Queue order (`fifo` or `lifo`), maximum pending jobs and queue deadline |
-| `MAX_BODY_BYTES`, `MAX_IMAGE_PIXELS`, `MAX_RECEIVING` | 16,777,216 bytes, 16,000,000 pixels, 16 requests | Encoded size, decoded image area and simultaneous body reads |
+| `BATCH_SIZE`, `BATCH_WAIT_MS` | 4, 0 ms | Maximum batch size and batching delay |
+| `QUEUE_POLICY`, `QUEUE_LIMIT`, `QUEUE_TIMEOUT_MS` | `lifo`, 4, 500 ms | Queue order (`fifo` or `lifo`), maximum pending jobs and queue deadline |
+| `MAX_BODY_BYTES`, `MAX_IMAGE_PIXELS`, `MAX_RECEIVING` | 67,108,864 bytes, 108,000,000 pixels, 16 requests | Encoded size, decoded image area and simultaneous body reads |
 | `MODEL_TIMEOUT_MS`, `MODEL_ERROR_LIMIT` | 10,000 ms, 3 | After warm-up, a timed-out batch or consecutive CUDA or internal model failures makes the service unhealthy and triggers a nonzero exit. |
 | `GPU_MEM_LIMIT_MB` | Unset | Optional PyTorch allocator cap in MiB, further limited to 70% of free GPU memory at model initialization when set |
 | `REQUEST_DEADLINE_MS`, `RECEIVE_TIMEOUT_MS` | 10,000 ms, 10,000 ms | Budget from receipt of the request headers and maximum body upload time. |
 | `STARTUP_TIMEOUT_MS` | 110,000 ms | Maximum time for model load and warm-up before a nonzero exit. The deployed service grants a 120-second health grace period. |
 | `LOG_PROFILE` | `verbose` | Structured summary every 10 seconds with the three slowest requests. `normal` emits a summary every 30 seconds. Stage times are batch wall times on the host. GPU statistics are sampled when NVML is available. |
 | `PIPELINE_PREFETCH` | 0 | Prepare accepted JPEGs for the next batch on CPU while the GPU processes the current batch. Batch output order and request IDs are preserved. |
-| `DET_FASTPATH`, `POSE_DECODE_FAST` | 0, 0 | Optional FP32 person selection and batched pose decoding. Validate coordinates before enabling either. |
+| `DET_FASTPATH`, `POSE_DECODE_FAST` | 1, 1 (reference FP32) | Optional FP32 person selection and batched pose decoding. Validate coordinates before enabling either. |
 
 Both budgets match the ten-second client limit so a slow upload can still succeed. Queue residence is separately limited to 500 ms after admission. An idle worker accepts requests with time remaining. While the worker is busy, admission compares the remaining budget with p95 of up to 32 successful batches from the last 60 seconds, capped at the model watchdog. When forming a batch, the worker checks queued requests again using the time left after waiting. A request admitted to an idle worker bypasses the estimate only in the first batch selected after admission. If a newer request overtakes it under LIFO, its next batch rechecks the remaining budget. The probe allowed after three consecutive predictive rejections also bypasses the estimate. Both still require a positive remaining budget. A dispatched batch runs to completion under the model watchdog.
 
-The defaults of 16 MiB and 16 million pixels cover the observed maximum of 1,955,272 bytes and 409,600 pixels in the COCO 2017 training and validation images.
+The service accepts JPEGs up to 64 MiB and 108 megapixels. At default concurrency, 16 uploads, four queued bodies and four in-flight bodies can hold 1.5 GiB of encoded content. Decode runs on at most four images simultaneously. LIFO requires the queue limit to be at least the batch size.
 
 The mock engine checks JPEGs, consumes the sampled CPU time on one worker thread and sleeps for simulated GPU work. It returns 133 pairs and triples of zeros for a successful synthetic prediction. An injected prediction error sets each x coordinate to 100. An optional `X-Mock-Image-Key` request header selects a profile key. Its default is the SHA-256 hex digest of the JPEG, so repeated images receive consistent predictions across replicas. The `loop_lag_ms.p99` log field is the 99th percentile of event-loop delay samples in that summary window.
 

@@ -364,6 +364,36 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(len((proc.stdout + proc.stderr).splitlines()), 1)
         self.assertEqual(json.loads(proc.stdout)["event"], "config_error")
 
+    def test_deployment_defaults(self):
+        from config import Config, ModelOptions, flag
+
+        with patch.dict(os.environ, {}, clear=True):
+            config = Config.from_env()
+            self.assertEqual(
+                (config.policy, config.capacity, config.batch, config.window), ("lifo", 4, 4, 0)
+            )
+            self.assertEqual(
+                (config.pixels, config.body_bytes, config.receiving), (108_000_000, 64 << 20, 16)
+            )
+            self.assertEqual(config.backend, "real")
+            self.assertEqual(config.log_profile, "verbose")
+            self.assertTrue(ModelOptions.from_env().det_fastpath)
+            self.assertTrue(ModelOptions.from_env().fast_decode)
+            self.assertFalse(flag("PIPELINE_PREFETCH"))
+
+    def test_invalid_settings_report_key_before_start(self):
+        for env, name in (
+            ({"QUEUE_LIMIT": "2"}, "QUEUE_LIMIT"),
+            ({"MAX_IMAGE_PIXELS": "oops"}, "MAX_IMAGE_PIXELS"),
+            ({"DET_FASTPATH": "yes"}, "DET_FASTPATH"),
+            ({"GPU_MEM_LIMIT_MB": "-1"}, "GPU_MEM_LIMIT_MB"),
+        ):
+            with self.subTest(env=env):
+                proc = self.run_app(**env)
+                self.assertEqual(proc.returncode, 2)
+                self.assertEqual(len((proc.stdout + proc.stderr).splitlines()), 1)
+                self.assertIn(name, json.loads(proc.stdout)["cause"])
+
     def test_production_rejects_missing_mock_engine(self):
         proc = self.run_app(ENGINE="mock", PYTHONPATH=str(Path(app.__file__).resolve().parent))
         self.assertEqual(proc.returncode, 2)
@@ -378,5 +408,5 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         logs = [json.loads(line) for line in proc.stdout.splitlines()]
         self.assertEqual(logs[-1]["event"], "bind_error")
-        self.assertIn("address already in use", logs[-1]["cause"].lower())
+        self.assertRegex(logs[-1]["cause"].lower(), r"address already in use|winerror 10048")
         self.assertNotIn("ready", [row["event"] for row in logs])

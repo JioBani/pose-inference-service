@@ -121,7 +121,7 @@ class PoseCore:
         from mmengine.dataset import Compose
         from mmpose.apis import init_model
 
-        options = ModelOptions.from_env()
+        options = ModelOptions.from_env(precision)
         det_config = Path(mmdet.__file__).parent / ".mim/configs/rtmdet/rtmdet_x_8xb32-300e_coco.py"
         pose_config = "/opt/mmpose/projects/rtmpose3d/configs/rtmw3d-x_8xb32_cocktail14-384x288.py"
         self.detector = init_detector(

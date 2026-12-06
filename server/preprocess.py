@@ -1,8 +1,16 @@
 import os
 from dataclasses import dataclass
 
+from config import MAX_PIXELS
+
 # OpenCV reads this once when its image codec library is loaded.
-os.environ["OPENCV_IO_MAX_IMAGE_PIXELS"] = os.getenv("MAX_IMAGE_PIXELS", "16000000")
+os.environ["OPENCV_IO_MAX_IMAGE_PIXELS"] = str(MAX_PIXELS)
+try:
+    limit = int(os.environ.get("MAX_IMAGE_PIXELS", MAX_PIXELS))
+    if 0 < limit <= 2**63 - 1:
+        os.environ["OPENCV_IO_MAX_IMAGE_PIXELS"] = str(limit)
+except ValueError:
+    pass  # Config reports malformed settings before binding the HTTP port.
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402

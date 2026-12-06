@@ -2,12 +2,13 @@ import json
 import os
 import socket
 import sys
+from dataclasses import asdict
 from importlib.util import find_spec
 
 from admission import Admission
 from aiohttp import web
 from batching import Batcher
-from config import Config, integer
+from config import Config, ModelOptions, flag, integer
 from engine import FakeBackend, RealBackend
 from http_routes import Routes
 from lifecycle import Lifecycle
@@ -16,6 +17,40 @@ from metrics import Metrics
 
 def application(stream=None, capture_native: bool = False) -> web.Application:
     config = Config.from_env()
+    model = ModelOptions.from_env(config.precision)
+    if model.det_fastpath and (
+        model.sync_reduce or config.precision != "fp32" or "DET_CONFIG" in os.environ
+    ):
+        raise ValueError("DET_FASTPATH requires reference FP32 with SYNC_REDUCE off")
+    if model.fast_decode and config.precision != "fp32":
+        raise ValueError("POSE_DECODE_FAST requires FP32")
+    if model.sync_reduce and (config.precision != "fp32" or "DET_CONFIG" in os.environ):
+        raise ValueError("SYNC_REDUCE requires the reference FP32 detector")
+    settings = {
+        **asdict(config),
+        **asdict(model),
+        "port": integer("PORT", 8080),
+        "host": os.getenv("HOST", "0.0.0.0"),
+        **{
+            k: flag(k)
+            for k in (
+                "PIPELINE_PREFETCH",
+                "CUDNN_BENCHMARK",
+                "CUDNN_ALLOW_TF32",
+                "MATMUL_ALLOW_TF32",
+            )
+        },
+        "GPU_MEM_LIMIT_MB": integer("GPU_MEM_LIMIT_MB", 1)
+        if "GPU_MEM_LIMIT_MB" in os.environ
+        else None,
+    }
+    settings.update(
+        {
+            k: os.environ[k]
+            for k in ("DET_CONFIG", "POSE_CONFIG", "DET_WEIGHTS", "POSE_WEIGHTS")
+            if k in os.environ
+        }
+    )
     middlewares = []
     route_type = Routes
     if config.backend == "mock":
@@ -31,10 +66,13 @@ def application(stream=None, capture_native: bool = False) -> web.Application:
             config.threads, config.precision, config.error_limit, config.model_timeout
         )
     else:
+        settings.update(
+            STARTUP_MS=integer("STARTUP_MS", 0, 0), FAKE_BATCH_MS=integer("FAKE_BATCH_MS", 10, 0)
+        )
         engine = FakeBackend(
             config.threads,
-            integer("STARTUP_MS", 0, 0) / 1000,
-            integer("FAKE_BATCH_MS", 10, 0) / 1000,
+            settings["STARTUP_MS"] / 1000,
+            settings["FAKE_BATCH_MS"] / 1000,
         )
     prepare = engine.start_input if isinstance(engine, RealBackend) and engine.prefetch else None
     queue = Admission(config.capacity, config.deadline, config.policy, prepare, config.batch)
@@ -43,7 +81,7 @@ def application(stream=None, capture_native: bool = False) -> web.Application:
         metrics.native.capture()
     batcher = Batcher(engine, queue, config.batch, config.window, metrics, config.model_timeout)
     routes = route_type(config, batcher, metrics)
-    lifecycle = Lifecycle(config, engine, batcher, metrics)
+    lifecycle = Lifecycle(config, engine, batcher, metrics, settings)
     app = web.Application(
         client_max_size=config.body_bytes,
         handler_args={"auto_decompress": False},

@@ -12,7 +12,10 @@ from metrics import Metrics
 
 
 class Lifecycle:
-    def __init__(self, config: Config, engine: Engine, batcher: Batcher, metrics: Metrics):
+    def __init__(
+        self, config: Config, engine: Engine, batcher: Batcher, metrics: Metrics, settings: dict
+    ):
+        self.settings = settings
         self.config = config
         self.engine = engine
         self.batcher = batcher
@@ -20,7 +23,12 @@ class Lifecycle:
 
     async def supervise(self) -> None:
         start = monotonic()
-        self.metrics.event("starting", health=503)
+        warning = (
+            {"warning": "BACKEND=fake serves synthetic predictions"}
+            if self.config.backend == "fake"
+            else {}
+        )
+        self.metrics.event("starting", health=503, settings=self.settings, **warning)
         try:
             await asyncio.wait_for(self.engine.prepare(), self.config.startup_timeout)
             if self.batcher.state != "starting":
