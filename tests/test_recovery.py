@@ -7,13 +7,14 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
-from admission import Admission, Busy
+from admission import Admission, Busy, RetryBudget
 from batching import Batcher
 from engine import FatalInferenceError, RealBackend
 from lifecycle import Lifecycle
 from metrics import Metrics
 from pose_core import service_predict
 from pose_decode import SingleImageOOM
+from preprocess import Prepared
 from timing import active_stage
 
 
@@ -53,6 +54,28 @@ class SplitTests(unittest.TestCase):
         self.assertIn("predict:", str(failure))
         self.assertEqual(calls, [(0, 1, 2, 3), (0, 1), (2, 3), (2,), (3,)])
 
+    def test_retry_budget_filters_each_row_before_each_attempt(self):
+        now = [100.0]
+        calls, published = [], []
+
+        def predict(images):
+            calls.append(list(images))
+            now[0] += 1.36
+            if len(images) > 1:
+                raise MemoryError("oom")
+            return list(images)
+
+        budget = RetryBudget([102, 110, 110, 104], 0.5, lambda i, row: published.append((i, row)))
+        cuda = SimpleNamespace(OutOfMemoryError=MemoryError, empty_cache=Mock())
+        with patch("pose_core.monotonic", side_effect=lambda: now[0]):
+            rows = service_predict(predict, list(range(4)), cuda, budget)
+        self.assertEqual(calls, [[0, 1, 2, 3], [1], [2]])
+        self.assertEqual([rows[i] for i in (1, 2)], [1, 2])
+        self.assertTrue(
+            all(isinstance(rows[i], Busy) and rows[i].reason == "deadline" for i in (0, 3))
+        )
+        self.assertEqual([i for i, _ in published], [0, 1, 3, 2])
+
 
 class SupervisorTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -84,16 +107,17 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
             return [dict(id=int(i)) for i in images]
 
         self.engine.core.predict = predict
-        rows = await self.dispatch(range(4))
-        self.assertEqual([rows[i]["id"] for i in (0, 1, 3)], [0, 1, 3])
-        self.assertEqual(rows[2].reason, "backend_error")
-        self.assertEqual(self.engine.consecutive_errors, 1)
-        await self.dispatch([0])
-        self.assertEqual(self.engine.consecutive_errors, 0)
+        for _ in range(3):
+            rows = await self.dispatch(range(4))
+            self.assertEqual([rows[i]["id"] for i in (0, 1, 3)], [0, 1, 3])
+            self.assertEqual(rows[2].reason, "backend_error")
+            self.assertEqual(self.engine.consecutive_errors, 0)
         await self.dispatch([2, 2, 2, 2])
         self.assertEqual(self.engine.consecutive_errors, 1)
-
-        replies = [self.batcher.queue.admit(i) for i in range(4)]
+        await self.dispatch(range(4))
+        self.assertEqual(self.engine.consecutive_errors, 0)
+        await self.dispatch([2])
+        replies = [self.batcher.queue.admit(2) for _ in range(4)]
         lifecycle = Lifecycle(
             SimpleNamespace(backend="real", startup_timeout=1),
             self.engine,
@@ -107,8 +131,9 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         timer.return_value.start.assert_called_once()
         self.assertFalse(self.batcher.ready)
         answers = await asyncio.gather(*replies, return_exceptions=True)
-        self.assertEqual([answers[i]["id"] for i in (0, 1, 3)], [0, 1, 3])
-        self.assertIsInstance(answers[2], Busy)
+        self.assertTrue(
+            all(isinstance(row, Busy) and row.reason == "backend_error" for row in answers)
+        )
         fatal = json.loads(self.stream.getvalue().splitlines()[-1])
         self.assertEqual((fatal["event"], fatal["health"]), ("fail_stop", 503))
         self.assertEqual(
@@ -116,6 +141,23 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(any("dispatch" in f for f in fatal["trace"][0]["frames"]))
         self.assertIn("fixture OOM", fatal["trace"][1]["detail"])
+
+    async def test_large_only_oom_does_not_increment_streak(self):
+        self.engine.core.predict = Mock(side_effect=MemoryError("allocation"))
+        small = np.zeros((2, 2, 3), dtype=np.uint8)
+        phone = np.broadcast_to(np.uint8(0), (4000, 6000, 3))
+        for image in (phone, Prepared(phone, {})):
+            with patch.object(
+                self.engine, "decode_batch", AsyncMock(side_effect=lambda _, image=image: [image])
+            ):
+                for _ in range(3):
+                    rows = await self.engine.predict([b"jpeg"])
+                    self.assertIsInstance(rows[0], SingleImageOOM)
+                    self.assertEqual(self.engine.consecutive_errors, 0)
+        with patch.object(self.engine, "decode_batch", AsyncMock(return_value=[phone, small])):
+            await self.engine.predict([b"a", b"b"])
+            self.assertEqual(self.engine.consecutive_errors, 1)
+        self.assertEqual(self.engine.core.cuda.empty_cache.call_count, 9)
 
     async def test_timeout_ignores_unfinished_stage_metrics(self):
         release = threading.Event()

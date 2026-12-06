@@ -74,6 +74,8 @@ class Config:
 
         if config.policy == "lifo" and config.batch > config.capacity:
             raise ValueError("LIFO requires BATCH_SIZE <= QUEUE_LIMIT")
+        if config.request_deadline > 10:
+            raise ValueError("REQUEST_DEADLINE_MS exceeds 10000")
         return config
 
 

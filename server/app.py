@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import socket
@@ -13,6 +14,8 @@ from engine import FakeBackend, RealBackend
 from http_routes import Routes
 from lifecycle import Lifecycle
 from metrics import Metrics
+
+METRICS = web.AppKey("metrics", Metrics)
 
 
 def application(stream=None, capture_native: bool = False) -> web.Application:
@@ -87,6 +90,7 @@ def application(stream=None, capture_native: bool = False) -> web.Application:
         handler_args={"auto_decompress": False},
         middlewares=middlewares,
     )
+    app[METRICS] = metrics
     app.router.add_get("/health", routes.health)
     app.router.add_post("/infer", routes.infer)
     app.on_shutdown.append(lifecycle.drain)
@@ -97,6 +101,7 @@ def application(stream=None, capture_native: bool = False) -> web.Application:
 if __name__ == "__main__":
     # Native codecs and model libraries write outside the service log rate limiter.
     with os.fdopen(os.dup(sys.stdout.fileno()), "w", buffering=1) as stream:
+        app = None
         try:
             port = integer("PORT", 8080)
             if port > 65535:
@@ -112,9 +117,12 @@ if __name__ == "__main__":
             )
         except (ValueError, OSError) as exc:
             event, code = ("config_error", 2) if isinstance(exc, ValueError) else ("bind_error", 1)
-            print(
-                json.dumps(dict(target=socket.gethostname(), event=event, cause=str(exc))),
-                file=stream,
-                flush=True,
-            )
+            if app is None:
+                print(
+                    json.dumps(dict(target=socket.gethostname(), event=event, cause=str(exc))),
+                    file=stream,
+                    flush=True,
+                )
+            else:
+                asyncio.run(app[METRICS].event(event, cause=str(exc)))
             sys.exit(code)

@@ -33,17 +33,20 @@ class Metrics:
         self.errors = 0
         self.last_error: str | None = None
 
-    def event(self, event: str, **fields) -> None:
-        now = time.monotonic()
-        while self.emitted and now - self.emitted[0] >= 1:
-            self.emitted.popleft()
-        if len(self.emitted) < (5 if event == "fail_stop" else 4):
-            print(
-                json.dumps(dict(**self.identity, event=event, **fields), separators=(",", ":")),
-                file=self.stream,
-                flush=True,
-            )
-            self.emitted.append(now)
+    async def event(self, event: str, **fields) -> None:
+        # All emitters share one rolling window, including shutdown and startup errors.
+        while len(self.emitted) == 2:
+            remaining = self.emitted[0] + 1 - time.monotonic()
+            if remaining <= 0:
+                self.emitted.popleft()
+            else:
+                await asyncio.sleep(remaining)
+        print(
+            json.dumps(dict(**self.identity, event=event, **fields), separators=(",", ":")),
+            file=self.stream,
+            flush=True,
+        )
+        self.emitted.append(time.monotonic())
 
     def error(self, location: str, kind: str) -> None:
         self.error_counts[f"{location}.{kind}"] += 1
@@ -147,7 +150,7 @@ class Metrics:
             due = now + interval
             row = self.summary(len(queue.pending))
             row.pop("target")
-            self.event("summary", **row)
+            await self.event("summary", **row)
 
     def close(self) -> None:
         self.resources.close()

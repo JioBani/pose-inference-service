@@ -73,7 +73,17 @@ class ModelError(RuntimeError):
     """A model result violates its output contract."""
 
 
-class SingleImageOOM(RuntimeError):
+class DeviceError(RuntimeError):
+    """A device failed while serving a group of images."""
+
+
+def device_error(exc: Exception) -> bool:
+    return any(
+        tag in str(exc).lower() for tag in ("cuda", "cudnn", "cublas", "cusolver", "device-side")
+    )
+
+
+class SingleImageOOM(DeviceError):
     """One image still exhausted device memory when inferred alone."""
 
 

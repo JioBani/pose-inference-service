@@ -1,4 +1,5 @@
 import asyncio
+import json
 from time import monotonic
 
 from admission import Busy, Receivers
@@ -10,6 +11,29 @@ from pose_decode import InvalidPrediction, ModelError
 from preprocess import Oversize
 
 RECEIVE_STARTED = web.RequestKey("receive_started", float)
+
+
+class PredictionResponse(web.Response):
+    def __init__(self, rid: str, prediction: dict, deadline: float, span: dict, metrics: Metrics):
+        super().__init__(
+            text=json.dumps({"request_id": rid, **prediction}), content_type="application/json"
+        )
+        self.rid = rid
+        self.deadline = deadline
+        self.span = span
+        self.metrics = metrics
+
+    async def prepare(self, request):
+        if not self.prepared:
+            # Serialization and response middleware may have consumed the remaining budget.
+            if monotonic() >= self.deadline:
+                self.set_status(503)
+                self.body = b""
+                self.headers["X-Rejection-Reason"] = "deadline"
+                self.metrics.rejected["deadline"] += 1
+                self.metrics.timeouts["request"] += 1
+            self.metrics.finished(self.rid, self.status, self.span)
+        return await super().prepare(request)
 
 
 class Routes:
@@ -66,7 +90,7 @@ class Routes:
             return web.Response(status=500, headers={"X-Rejection-Reason": "internal_model_error"})
         if prediction is None:
             return web.Response(status=400)
-        return web.json_response({"request_id": rid, **prediction})
+        return PredictionResponse(rid, prediction, deadline, span, self.metrics)
 
     async def infer(self, request: web.Request) -> web.Response:
         start = request.get(RECEIVE_STARTED, monotonic())
@@ -94,7 +118,8 @@ class Routes:
             }
             if response.status in reasons:
                 self.metrics.http_errors[reasons[response.status]] += 1
-            self.metrics.finished(rid, response.status, span)
+            if not isinstance(response, PredictionResponse):
+                self.metrics.finished(rid, response.status, span)
             return response
         self.metrics.rejected[reason] += 1
         self.metrics.finished(rid, 503, span)

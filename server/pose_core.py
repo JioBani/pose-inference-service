@@ -5,15 +5,20 @@ import os
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from time import monotonic
 
 import numpy as np
+from admission import Busy, RetryBudget
 from config import ModelOptions, flag
 from detector import batch_boxes, cpu_detector_postprocess, fast_detector, person_box, selected_box
 from pose_cli import FileBatches
 from pose_decode import (
+    DeviceError,
+    ModelError,
     SingleImageOOM,
     batch_decode,
     coordinates,
+    device_error,
     error_location,
     fast_pose_decode,
     pose_row,
@@ -41,25 +46,71 @@ __all__ = [
 PRECISIONS = ("fp32", "det_fp16", "fp16")
 
 
-def service_predict(predict, images, cuda):
+def service_predict(predict, images, cuda, budget: RetryBudget | None = None, indices=None):
     if not images:
         return []
-    try:
-        rows = predict(images)
-        if len(rows) != len(images):
-            raise ValueError("model batch size mismatch")
+
+    def run(group):
+        try:
+            rows = predict(group)
+            if len(rows) != len(group):
+                raise ValueError("model batch size mismatch")
+            return rows
+        except cuda.OutOfMemoryError as exc:
+            failure = SingleImageOOM(error_location(exc)) if len(group) == 1 else None
+        # Release traceback-held tensors before the allocator is cleared.
+        cuda.empty_cache()
+        return [failure] if failure else None
+
+    started = monotonic()
+    rows = run(images)
+    if rows is not None:
         return rows
-    except cuda.OutOfMemoryError as exc:
-        if len(images) == 1:
-            failure = SingleImageOOM(error_location(exc))
-    # Drop the traceback's tensor references before freeing the cache or retrying.
-    cuda.empty_cache()
-    if len(images) == 1:
-        return [failure]
-    cut = len(images) // 2
-    return service_predict(predict, images[:cut], cuda) + service_predict(
-        predict, images[cut:], cuda
-    )
+
+    indices = range(len(images)) if indices is None else indices
+    results = [None] * len(images)
+    estimate = max(budget.estimate if budget else 0, monotonic() - started)
+
+    def finish(pos, row):
+        results[pos] = row
+        if budget:
+            budget.publish(indices[pos], row)
+
+    def retry(positions):
+        nonlocal estimate
+        if budget:
+            eligible = []
+            now = monotonic()
+            for pos in positions:
+                remaining = budget.deadlines[indices[pos]] - now
+                if remaining <= 0 or remaining < estimate:
+                    finish(pos, Busy("deadline"))
+                else:
+                    eligible.append(pos)
+            positions = eligible
+        if not positions:
+            return
+        start = monotonic()
+        try:
+            rows = run([images[p] for p in positions])
+        except Exception as exc:
+            # A failed retry owns only this subgroup; its siblings have independent results.
+            kind = DeviceError if device_error(exc) else ModelError
+            rows = [kind(error_location(exc))] * len(positions)
+        estimate = max(estimate, monotonic() - start)
+        if rows is None:
+            split(positions)
+        else:
+            for pos, row in zip(positions, rows, strict=True):
+                finish(pos, row)
+
+    def split(positions):
+        cut = len(positions) // 2
+        retry(positions[:cut])
+        retry(positions[cut:])
+
+    split(range(len(images)))
+    return results
 
 
 def use_channels_last(model):

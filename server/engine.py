@@ -5,8 +5,16 @@ from time import monotonic
 from typing import Protocol
 
 import numpy as np
+from admission import retry_budget
 from config import flag
-from pose_decode import InvalidPrediction, ModelError, SingleImageOOM, error_location
+from pose_decode import (
+    DeviceError,
+    InvalidPrediction,
+    ModelError,
+    SingleImageOOM,
+    device_error,
+    error_location,
+)
 from preprocess import cv2, decode
 from timing import active_stage
 
@@ -127,6 +135,8 @@ class RealBackend(ImageBackend):
                 self.core.predict,
                 [images[i] for i in valid],
                 self.core.cuda,
+                retry_budget.get(),
+                valid,
             )
         except (
             RuntimeError,
@@ -135,34 +145,44 @@ class RealBackend(ImageBackend):
             AttributeError,
             self.core.cuda.OutOfMemoryError,
         ) as exc:
-            device_failure = isinstance(exc, self.core.cuda.OutOfMemoryError) or any(
-                token in str(exc).lower()
-                for token in ("cuda", "cudnn", "cublas", "cusolver", "device-side")
-            )
+            device_failure = isinstance(exc, self.core.cuda.OutOfMemoryError) or device_error(exc)
             if device_failure:
                 self.consecutive_errors += 1
                 if self.consecutive_errors >= self.error_limit:
                     raise FatalInferenceError("consecutive device failures") from exc
                 raise
             predictions = [ModelError(error_location(exc))] * len(valid)
+        large_oom = (
+            len(valid) == len(images)
+            and all(isinstance(p, SingleImageOOM) for p in predictions)
+            and all(self.large_input(images[i]) for i in valid)
+        )
         for index, prediction in zip(valid, predictions, strict=True):
             images[index] = prediction
-        return self.check_rows(images)
+        return self.check_rows(images, large_oom)
+
+    @staticmethod
+    def large_input(image) -> bool:
+        from preprocess import Prepared
+
+        pixels = image.image if isinstance(image, Prepared) else image
+        return pixels.ndim >= 2 and pixels.shape[0] * pixels.shape[1] >= 24_000_000
 
     @property
     def fatal_model_error(self) -> bool:
         return self.consecutive_errors >= self.error_limit
 
-    def check_rows(self, images: list) -> list:
-        failure = next(
-            (row for row in images if isinstance(row, (SingleImageOOM, ModelError))), None
-        )
-        if failure is not None:
-            self.consecutive_errors += 1
-            self.failure_cause = failure
-        elif any(isinstance(row, dict) for row in images):
+    def check_rows(self, images: list, large_oom: bool = False) -> list:
+        if any(isinstance(row, dict) for row in images):
             self.consecutive_errors = 0
             self.failure_cause = None
+        elif (
+            images
+            and not large_oom
+            and all(isinstance(row, (DeviceError, ModelError)) for row in images)
+        ):
+            self.consecutive_errors += 1
+            self.failure_cause = images[0]
         return images
 
     def close(self) -> None:

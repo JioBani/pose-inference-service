@@ -2,6 +2,7 @@ import asyncio
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 
@@ -9,6 +10,16 @@ class Busy(Exception):
     def __init__(self, reason: str):
         super().__init__(reason)
         self.reason = reason
+
+
+@dataclass(frozen=True)
+class RetryBudget:
+    deadlines: list[float]
+    estimate: float
+    publish: Callable[[int, object], None]
+
+
+retry_budget: ContextVar[RetryBudget | None] = ContextVar("retry_budget", default=None)
 
 
 class Receivers:

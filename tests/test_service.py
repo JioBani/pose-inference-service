@@ -6,6 +6,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -158,7 +159,14 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         batcher = next(
             r.handler.__self__.batcher for r in client.app.router.routes() if r.method == "POST"
         )
-        self.assertEqual((await self.send(client, jpeg())).status, 200)
+        response = await self.send(client, jpeg())
+        self.assertEqual(
+            (response.status, response.headers["X-Rejection-Reason"]), (503, "deadline")
+        )
+        for _ in range(200):
+            if batcher.durations:
+                break
+            await asyncio.sleep(0.005)
         self.assertGreater(batcher.durations[-1][1], 0.05)
         batcher.engine.delay = 0
         self.assertEqual((await self.send(client, jpeg())).status, 200)
@@ -275,6 +283,108 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
                         )
                 self.assertEqual((await client.get("/health")).status, 200)
 
+    async def test_subgroup_failures_preserve_http_coordinates_and_health(self):
+        class Failing(CpuModel):
+            class cuda:
+                OutOfMemoryError = MemoryError
+                empty_cache = staticmethod(lambda: None)
+
+            mode = "b2"
+
+            def predict(self, images):
+                marks = [int(im[0, 0, 0]) for im in images]
+                if len(marks) == 4 or (3 in marks and len(marks) == 2 and self.mode != "b2"):
+                    raise MemoryError("injected")
+                if 3 in marks:
+                    raise ValueError("injected row shape")
+                if marks == [2] and self.mode == "mixed":
+                    raise MemoryError("injected leaf")
+                return super().predict(images)
+
+        with patch("pose_core.PoseCore", Failing):
+            client = await self.client(
+                BACKEND="real",
+                BATCH_SIZE="4",
+                BATCH_WAIT_MS="30",
+                MODEL_ERROR_LIMIT="1",
+                QUEUE_POLICY="fifo",
+            )
+            for mode, statuses in (
+                ("b2", [200, 200, 500, 500]),
+                ("b1", [200, 200, 200, 500]),
+                ("mixed", [200, 200, 503, 500]),
+            ):
+                Failing.mode = mode
+                replies = await asyncio.gather(
+                    *(self.send(client, jpeg(i), str(i)) for i in range(4))
+                )
+                self.assertEqual([resp.status for resp in replies], statuses)
+                for i, resp in enumerate(replies):
+                    if resp.status == 200:
+                        self.assertEqual(
+                            await resp.json(),
+                            {
+                                "request_id": str(i),
+                                "keypoints_2d": [[i, 1]] * 133,
+                                "keypoints_3d": [[i, 1, 2]] * 133,
+                            },
+                        )
+                self.assertEqual((await client.get("/health")).status, 200)
+
+    async def test_retry_crossing_ten_seconds_cannot_return_http_success(self):
+        now = [time.monotonic()]
+        first_received = threading.Event()
+
+        class SlowRetry(CpuModel):
+            class cuda:
+                OutOfMemoryError = MemoryError
+                empty_cache = staticmethod(lambda: None)
+
+            def predict(self, images):
+                if len(images) > 1:
+                    now[0] += 1
+                    raise MemoryError("retry separately")
+                if int(images[0][0, 0, 0]) == 2:
+                    if not first_received.wait(2):
+                        raise AssertionError("First subgroup was not delivered")
+                    now[0] += 10
+                return super().predict(images)
+
+        with patch("pose_core.PoseCore", SlowRetry):
+            client = await self.client(
+                BACKEND="real", BATCH_SIZE="2", QUEUE_POLICY="fifo", BATCH_WAIT_MS="30"
+            )
+            with (
+                patch("pose_core.monotonic", side_effect=lambda: now[0]),
+                patch("http_routes.monotonic", side_effect=lambda: now[0]),
+            ):
+                requests = [asyncio.create_task(self.send(client, jpeg(i), str(i))) for i in (1, 2)]
+                try:
+                    first = await requests[0]
+                finally:
+                    first_received.set()
+                late = await requests[1]
+            self.assertEqual(first.status, 200)
+            self.assertEqual((late.status, late.headers["X-Rejection-Reason"]), (503, "deadline"))
+            self.assertEqual(await late.read(), b"")
+
+    async def test_response_prepare_checks_absolute_deadline_after_serialization(self):
+        from http_routes import PredictionResponse
+
+        client = await self.client()
+        prepare = PredictionResponse.prepare
+
+        async def at_boundary(response, request):
+            with patch("http_routes.monotonic", return_value=response.deadline):
+                return await prepare(response, request)
+
+        with patch.object(PredictionResponse, "prepare", at_boundary):
+            response = await self.send(client, jpeg())
+        self.assertEqual(
+            (response.status, response.headers["X-Rejection-Reason"]), (503, "deadline")
+        )
+        self.assertEqual(await response.read(), b"")
+
     async def test_internal_batch_error_counted_once_without_retry(self):
         engine = RealBackend(1, "fp32", error_limit=2)
         self.addCleanup(engine.close)
@@ -341,23 +451,47 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(summary["rejected_all_by_reason"].values()), 4)
 
 
-class LoggingTests(unittest.TestCase):
+class LoggingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_startup_failure_summary_and_shutdown_share_rolling_log_budget(self):
+        clock = Mock(return_value=99.9)
+        timestamps = []
+
+        class Sink(io.StringIO):
+            def write(self, line):
+                if line.strip():
+                    timestamps.append(clock())
+                return super().write(line)
+
+        async def advance(seconds):
+            clock.return_value += seconds
+
+        metrics = Metrics(stream=Sink())
+        with (
+            patch("metrics.time", monotonic=clock),
+            patch("metrics.asyncio.sleep", side_effect=advance),
+        ):
+            for name in ("starting", "ready", "fail_stop", "summary", "draining", "stopped"):
+                await metrics.event(name)
+        self.assertEqual(len(timestamps), 6)
+        for start, third in zip(timestamps, timestamps[2:]):
+            self.assertGreaterEqual(third - start, 1)
+
     def test_engine_identity_in_both_summary_profiles(self):
         for profile in ("verbose", "normal"):
             for backend in ("fake", "real", "mock"):
                 with patch("metrics.Resources"):
                     self.assertEqual(Metrics(profile, backend).summary(0)["backend"], backend)
 
-    def test_rate_profiles_and_native_dump(self):
+    async def test_rate_profiles_and_native_dump(self):
         sink = io.StringIO()
         metrics = Metrics("verbose", stream=sink)
-        for _ in range(12):
-            metrics.event("starting")
+        await metrics.event("starting")
+        await metrics.event("ready")
         metrics.native.observe("stderr", "CUDA runtime warning 12")
         metrics.native.observe("stderr", "CUDA runtime warning 15")
-        metrics.event("fail_stop", native=metrics.native.snapshot(recent=True))
+        await metrics.event("fail_stop", native=metrics.native.snapshot(recent=True))
         lines = [json.loads(line) for line in sink.getvalue().splitlines()]
-        self.assertEqual(len(lines), 5)
+        self.assertEqual([row["event"] for row in lines], ["starting", "ready", "fail_stop"])
         self.assertTrue(all("target" in line for line in lines))
         native = lines[-1]["native"]
         self.assertEqual(native["counts"], {"stderr.cuda": 2})
@@ -405,6 +539,7 @@ class StartupTests(unittest.TestCase):
     def test_invalid_settings_report_key_before_start(self):
         for env, name in (
             ({"QUEUE_LIMIT": "2"}, "QUEUE_LIMIT"),
+            ({"REQUEST_DEADLINE_MS": "10001"}, "REQUEST_DEADLINE_MS"),
             ({"MAX_IMAGE_PIXELS": "oops"}, "MAX_IMAGE_PIXELS"),
             ({"DET_FASTPATH": "yes"}, "DET_FASTPATH"),
             ({"GPU_MEM_LIMIT_MB": "-1"}, "GPU_MEM_LIMIT_MB"),
