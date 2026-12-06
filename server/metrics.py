@@ -36,7 +36,7 @@ class Metrics:
         self.transition_logs = set()
         self.transition_order = asyncio.Lock()
 
-    def detector_transition(self, mode, reason, sticky, capacity):
+    def detector_transition(self, mode, reason, sticky, capacity, batch_id):
         changed = time.time()
         signal = self.control.signal(self.control.changed) if self.control else {}
 
@@ -48,6 +48,7 @@ class Metrics:
                     mode=mode,
                     reason=reason,
                     sticky=sticky,
+                    batch_id=batch_id,
                     fp32_capacity_rps=capacity,
                     **signal,
                 )

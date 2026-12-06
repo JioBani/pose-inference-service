@@ -59,6 +59,8 @@ class Lifecycle:
         except Exception as exc:
             self.batcher.state = "failed"
             try:
+                if self.metrics.transition_logs:
+                    await asyncio.gather(*self.metrics.transition_logs)
                 await self.metrics.event(
                     "fail_stop",
                     health=503,

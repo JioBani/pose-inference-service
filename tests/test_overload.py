@@ -3,7 +3,7 @@ import io
 import json
 import os
 import unittest
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -15,7 +15,7 @@ from engine import RealBackend
 from metrics import Metrics
 from overload import DetectorControl, DetectorPolicy
 from pose_decode import DeviceError
-from test_service import CpuModel
+from test_service import CpuModel, jpeg
 
 
 class ControlTests(unittest.TestCase):
@@ -104,10 +104,187 @@ class ControlTests(unittest.TestCase):
 
 
 class EngineTests(unittest.IsolatedAsyncioTestCase):
+    @asynccontextmanager
+    async def http_model(self, model, **settings):
+        from aiohttp.test_utils import TestClient, TestServer
+        from app import application
+
+        stream = io.StringIO()
+        env = dict(
+            BACKEND="real",
+            PRECISION="fp32",
+            BATCH_SIZE="1",
+            BATCH_WAIT_MS="0",
+            FORCE_DET_PRECISION="fp16",
+            PIPELINE_PREFETCH="0",
+            MODEL_ERROR_LIMIT="3",
+        )
+        with patch.dict(os.environ, env | settings), patch("pose_core.PoseCore", model):
+            async with TestClient(TestServer(application(stream))) as client:
+
+                async def ready():
+                    while (await client.get("/health")).status != 200:
+                        await asyncio.sleep(0.005)
+
+                await asyncio.wait_for(ready(), 3)
+                routes = next(
+                    r.handler.__self__ for r in client.app.router.routes() if r.method == "POST"
+                )
+                yield client, routes.batcher.engine, stream
+
+    async def test_http_half_fault_matrix(self):
+        faults = (
+            "oom",
+            "cuda_error",
+            "cache_error",
+            "nonfinite",
+            "python",
+            "row_error",
+            "wrong_count",
+        )
+        for fault in faults:
+            for fp32_fails in (False, True):
+                with (
+                    self.subTest(fault=fault, fp32_fails=fp32_fails),
+                    patch("lifecycle.threading.Timer") as exit_timer,
+                ):
+                    modes = []
+                    cache = Mock(
+                        side_effect=RuntimeError("CUDA cleanup failed")
+                        if fault == "cache_error"
+                        else None
+                    )
+
+                    class Probe(CpuModel):
+                        cuda = SimpleNamespace(OutOfMemoryError=MemoryError, empty_cache=cache)
+
+                        def predict(self, images):
+                            if not np.any(images[0]):
+                                return super().predict(images)  # Warm-up.
+                            half = getattr(self, "adaptive_half", False)
+                            modes.append(half)
+                            if half:
+                                if fault in ("oom", "cache_error"):
+                                    raise MemoryError("allocation")
+                                if fault == "cuda_error":
+                                    raise RuntimeError("CUDA driver error")
+                                if fault == "python":
+                                    raise KeyError("missing feature")
+                                if fault == "row_error":
+                                    return [ValueError("model output")]
+                                if fault == "wrong_count":
+                                    return []
+                                return [dict(keypoints_2d=[[np.nan, 1]], keypoints_3d=[[1, 1, 2]])]
+                            if fp32_fails:
+                                if fault == "python":
+                                    raise KeyError("missing FP32 feature")
+                                raise RuntimeError("CUDA driver error after retry")
+                            return super().predict(images)
+
+                    async with self.http_model(Probe) as (client, engine, stream):
+                        for n in (1, 2, 3):
+                            reply = await client.post(
+                                "/infer", data=jpeg(17), headers={"X-Request-Id": str(n)}
+                            )
+                            if fp32_fails:
+                                self.assertEqual(reply.status, 500 if fault == "python" else 503)
+                                self.assertEqual(
+                                    reply.headers["X-Rejection-Reason"],
+                                    "internal_model_error"
+                                    if fault == "python"
+                                    else "backend_error",
+                                )
+                            else:
+                                self.assertEqual(reply.status, 200)
+                                self.assertEqual(reply.headers["X-Detector-Precision"], "fp32")
+                                self.assertEqual(reply.headers["X-Inference-Batch"], str(n))
+                                self.assertEqual((await reply.json())["request_id"], str(n))
+                            self.assertTrue(engine.control.disabled)
+                            self.assertFalse(engine.control.half)
+                            self.assertEqual(engine.consecutive_errors, n if fp32_fails else 0)
+                            self.assertEqual(
+                                (await client.get("/health")).status,
+                                503 if fp32_fails and n == 3 else 200,
+                            )
+                    self.assertEqual(modes, [True, False, False, False])
+                    self.assertEqual(cache.call_count, int(fault in ("oom", "cache_error")))
+                    self.assertEqual(exit_timer.called, fp32_fails)
+                    if fp32_fails:
+                        self.assertEqual(exit_timer.call_args.kwargs["args"], (1,))
+                    transitions = [
+                        r
+                        for r in map(json.loads, stream.getvalue().splitlines())
+                        if r["event"] == "detector_precision"
+                    ]
+                    self.assertEqual(
+                        [(r["mode"], r["sticky"], r["batch_id"]) for r in transitions],
+                        [("fp16", False, 1), ("fp32", True, 1)],
+                    )
+                    if fault == "cache_error":
+                        self.assertIn("empty_cache:RuntimeError", transitions[-1]["reason"])
+
+    async def test_split_retry_response_headers(self):
+        class Split(CpuModel):
+            cuda = SimpleNamespace(OutOfMemoryError=MemoryError, empty_cache=Mock())
+
+            def predict(self, images):
+                if len(images) > 1:
+                    raise MemoryError("split")
+                return super().predict(images)
+
+        async with self.http_model(
+            Split, BATCH_SIZE="2", BATCH_WAIT_MS="500", QUEUE_TIMEOUT_MS="2000"
+        ) as (client, engine, _):
+            replies = await asyncio.gather(
+                *(
+                    client.post("/infer", data=jpeg(n), headers={"X-Request-Id": str(n)})
+                    for n in (17, 18)
+                )
+            )
+            for n, reply in zip((17, 18), replies):
+                self.assertEqual(reply.status, 200)
+                self.assertEqual(reply.headers["X-Detector-Precision"], "fp32")
+                self.assertEqual(reply.headers["X-Inference-Batch"], "1")
+                self.assertEqual(
+                    await reply.json(),
+                    dict(
+                        request_id=str(n),
+                        keypoints_2d=[[n, 1]] * 133,
+                        keypoints_3d=[[n, 1, 2]] * 133,
+                    ),
+                )
+            self.assertTrue(engine.control.disabled)
+            self.assertEqual(Split.cuda.empty_cache.call_count, 2)
+
+    async def test_automatic_http_headers_follow_each_completed_batch(self):
+        async with self.http_model(CpuModel, FORCE_DET_PRECISION="", OVERLOAD_DET_FP16="1") as (
+            client,
+            engine,
+            _,
+        ):
+            now = 0
+            engine.control = DetectorControl(engine.control.policy, lambda: now)
+
+            async def check(expected):
+                reply = await client.post("/infer", data=jpeg(17), headers={"X-Request-Id": "auto"})
+                self.assertEqual(
+                    (reply.status, reply.headers["X-Detector-Precision"]), (200, expected)
+                )
+
+            await check("fp32")
+            engine.control.completed_fp32(1, 10)
+            for _ in range(5):
+                for _ in range(5):
+                    engine.control.observe()
+                engine.control.observe(eviction=True)
+                now += 1
+            await check("fp16")
+            now += 15
+            await check("fp32")
+
     async def test_forced_http_keeps_fast_paths_and_reports_startup_mode(self):
         from aiohttp.test_utils import TestClient, TestServer
         from app import application
-        from test_service import jpeg
 
         modes = []
 
@@ -138,6 +315,8 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0.005)
                 r = await client.post("/infer", data=jpeg(17), headers={"X-Request-Id": "forced"})
                 self.assertEqual(r.status, 200)
+                self.assertEqual(r.headers["X-Detector-Precision"], "fp16")
+                self.assertEqual(r.headers["X-Inference-Batch"], "1")
                 self.assertEqual((await r.json())["keypoints_2d"], [[17, 1]] * 133)
                 self.assertEqual((await client.get("/health")).status, 200)
             finally:
@@ -251,8 +430,8 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         await metrics.event("starting")
         await metrics.event("ready")
         before = asyncio.get_running_loop().time()
-        metrics.detector_transition("fp16", "overload", False, 10)
-        metrics.detector_transition("fp32", "ValueError", True, 10)
+        metrics.detector_transition("fp16", "overload", False, 10, 1)
+        metrics.detector_transition("fp32", "ValueError", True, 10, 1)
         await asyncio.gather(*metrics.transition_logs)
         self.assertGreaterEqual(asyncio.get_running_loop().time() - before, 0.95)
         events = [json.loads(s) for s in stream.getvalue().splitlines()]

@@ -6,6 +6,7 @@ from admission import Busy, Receivers
 from aiohttp import web
 from batching import Batcher
 from config import Config
+from engine import DetectorPrediction
 from metrics import Metrics
 from pose_decode import InvalidPrediction, ModelError
 from preprocess import Oversize
@@ -22,6 +23,9 @@ class PredictionResponse(web.Response):
         self.deadline = deadline
         self.span = span
         self.metrics = metrics
+        if isinstance(prediction, DetectorPrediction):
+            self.headers["X-Detector-Precision"] = prediction.precision
+            self.headers["X-Inference-Batch"] = str(prediction.batch_id)
 
     async def prepare(self, request):
         if not self.prepared:

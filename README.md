@@ -31,6 +31,8 @@ The CPU suite sends JPEGs over HTTP and checks IDs, coordinates, admission limit
 
 `POST /infer` accepts raw JPEG bytes and requires an `X-Request-Id` header.
 
+Successful real-model responses report the detector precision used for that row in `X-Detector-Precision` (`fp16` or `fp32`). The process-local `X-Inference-Batch` matches `batch_id` in precision transition logs. A successful FP32 retry reports `fp32`.
+
 ```sh
 curl --fail-with-body -H 'Content-Type: image/jpeg' -H 'X-Request-Id: frame-42' \
   --data-binary @frame.jpg http://localhost:8080/infer

@@ -23,6 +23,13 @@ class FatalInferenceError(RuntimeError):
     pass
 
 
+class DetectorPrediction(dict):
+    def __init__(self, row: dict, precision: str, batch_id: int):
+        super().__init__(row)
+        self.precision = precision
+        self.batch_id = batch_id
+
+
 def try_half(core, images):
     core.adaptive_half = True
     try:
@@ -34,15 +41,9 @@ def try_half(core, images):
                 raise row
             if not all(np.isfinite(row[key]).all() for key in ("keypoints_2d", "keypoints_3d")):
                 raise FloatingPointError("nonfinite prediction")
-        return rows, None
-    except Exception as exc:
-        reason = type(exc).__name__
-        oom = isinstance(exc, core.cuda.OutOfMemoryError)
+        return rows
     finally:
         core.adaptive_half = False
-    if oom:
-        core.cuda.empty_cache()
-    return None, reason
 
 
 class Engine(Protocol):
@@ -102,6 +103,7 @@ class RealBackend(ImageBackend):
         self.failure_cause = None
         self.control = None
         self.on_transition = None
+        self.batch_id = 0
 
     def load(self):
         from pose_core import PoseCore
@@ -135,11 +137,16 @@ class RealBackend(ImageBackend):
     async def predict(self, bodies: list) -> list:
         control = self.control
         start = monotonic()
+        self.batch_id += 1
         if control:
             reason = control.select()
             if reason:
                 self.on_transition(
-                    "fp16" if control.half else "fp32", reason, False, control.capacity
+                    "fp16" if control.half else "fp32",
+                    reason,
+                    False,
+                    control.capacity,
+                    self.batch_id,
                 )
         use_half = bool(control and control.half)
         try:
@@ -166,16 +173,27 @@ class RealBackend(ImageBackend):
             return images
         if self.control and self.control.half:
             half_start = monotonic()
-            predictions, reason = await asyncio.get_running_loop().run_in_executor(
-                self.worker, copy_context().run, try_half, self.core, [images[i] for i in valid]
-            )
-            if reason is None:
+            loop = asyncio.get_running_loop()
+            try:
+                predictions = await loop.run_in_executor(
+                    self.worker, copy_context().run, try_half, self.core, [images[i] for i in valid]
+                )
+            except Exception as exc:
+                reason = type(exc).__name__
+                oom = isinstance(exc, self.core.cuda.OutOfMemoryError)
+                self.control.disable()
+            else:
                 for index, row in zip(valid, predictions, strict=True):
-                    images[index] = row
+                    images[index] = DetectorPrediction(row, "fp16", self.batch_id)
                 self.record_batch(images, images)
                 return images
-            self.control.disable()
-            self.on_transition("fp32", reason, True, self.control.capacity)
+            if oom:
+                # The failed attempt's traceback has released its tensors before cleanup.
+                try:
+                    await loop.run_in_executor(self.worker, self.core.cuda.empty_cache)
+                except Exception as exc:
+                    reason += f"/empty_cache:{type(exc).__name__}"
+            self.on_transition("fp32", reason, True, self.control.capacity, self.batch_id)
             budget = retry_budget.get()
             if budget:
                 now = monotonic()
@@ -193,24 +211,28 @@ class RealBackend(ImageBackend):
                     self.record_batch(images, images)
                     return images
         device_cause = None
+        precision = "fp32" if self.precision == "fp32" else "fp16"
+        batch_id = self.batch_id
+
+        def predict(group):
+            # Split retries may publish a successful row before the full batch returns.
+            return [
+                DetectorPrediction(row, precision, batch_id) if isinstance(row, dict) else row
+                for row in self.core.predict(group)
+            ]
+
         try:
             predictions = await asyncio.get_running_loop().run_in_executor(
                 self.worker,
                 copy_context().run,
                 service_predict,
-                self.core.predict,
+                predict,
                 [images[i] for i in valid],
                 self.core.cuda,
                 retry_budget.get(),
                 valid,
             )
-        except (
-            RuntimeError,
-            ValueError,
-            TypeError,
-            AttributeError,
-            self.core.cuda.OutOfMemoryError,
-        ) as exc:
+        except Exception as exc:
             if isinstance(exc, self.core.cuda.OutOfMemoryError) or device_error(exc):
                 device_cause = exc
                 failure = DeviceError(error_location(exc))
