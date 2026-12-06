@@ -137,7 +137,7 @@ Resources:
             - {Name: POSE_DECODE_FAST, Value: !Ref PoseDecodeFast}
             - {Name: PIPELINE_PREFETCH, Value: !Ref PipelinePrefetch}
           Essential: true
-          User: "10001"
+          User: "10001:10001"
           ReadonlyRootFilesystem: true
           Privileged: false
           PortMappings: [{ContainerPort: 8080, Protocol: tcp}]
