@@ -104,6 +104,7 @@ class RealBackend(ImageBackend):
         self.control = None
         self.on_transition = None
         self.batch_id = 0
+        self.on_fp32_sample = None
 
     def load(self):
         from pose_core import PoseCore
@@ -136,7 +137,6 @@ class RealBackend(ImageBackend):
 
     async def predict(self, bodies: list) -> list:
         control = self.control
-        start = monotonic()
         self.batch_id += 1
         if control:
             reason = control.select()
@@ -148,13 +148,10 @@ class RealBackend(ImageBackend):
                     control.capacity,
                     self.batch_id,
                 )
-        use_half = bool(control and control.half)
         try:
             rows = await asyncio.wait_for(self._predict(bodies), self.timeout)
         except asyncio.TimeoutError as exc:
             raise FatalInferenceError("inference timeout") from exc
-        if control and not use_half:
-            control.completed_fp32(sum(isinstance(row, dict) for row in rows), monotonic() - start)
         return rows
 
     async def _predict(self, bodies: list) -> list:
@@ -171,7 +168,8 @@ class RealBackend(ImageBackend):
         if not valid:
             self.record_batch(images, images)
             return images
-        if self.control and self.control.half:
+        half_attempt = self.control and self.control.half
+        if half_attempt:
             half_start = monotonic()
             loop = asyncio.get_running_loop()
             try:
@@ -202,7 +200,7 @@ class RealBackend(ImageBackend):
                 for i in valid:
                     remaining = budget.deadlines[i] - now
                     if remaining <= 0 or remaining < estimate:
-                        images[i] = Busy("deadline")
+                        images[i] = Busy("deadline", "retry")
                         budget.publish(i, images[i])
                     else:
                         eligible.append(i)
@@ -214,11 +212,21 @@ class RealBackend(ImageBackend):
         precision = "fp32" if self.precision == "fp32" else "fp16"
         batch_id = self.batch_id
 
+        sample_seconds = None
+
         def predict(group):
+            nonlocal sample_seconds
+            measure = (
+                not half_attempt and self.precision == "fp32" and len(group) == len(bodies) == 4
+            )
+            started = monotonic() if measure else 0
+            result = self.core.predict(group)
+            if measure and len(result) == 4 and all(isinstance(row, dict) for row in result):
+                sample_seconds = monotonic() - started
             # Split retries may publish a successful row before the full batch returns.
             return [
                 DetectorPrediction(row, precision, batch_id) if isinstance(row, dict) else row
-                for row in self.core.predict(group)
+                for row in result
             ]
 
         try:
@@ -239,6 +247,11 @@ class RealBackend(ImageBackend):
             else:
                 failure = ModelError(error_location(exc))
             predictions = [failure] * len(valid)
+        if sample_seconds is not None:
+            if self.control:
+                self.control.completed_fp32(4, sample_seconds)
+            if self.on_fp32_sample:
+                self.on_fp32_sample(sample_seconds)
         rows = images.copy()
         for index, prediction in zip(valid, predictions, strict=True):
             rows[index] = prediction

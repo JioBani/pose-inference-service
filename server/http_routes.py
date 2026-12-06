@@ -33,9 +33,11 @@ class PredictionResponse(web.Response):
             if monotonic() >= self.deadline:
                 self.set_status(503)
                 self.body = b""
+                for header in ("Content-Type", "X-Detector-Precision", "X-Inference-Batch"):
+                    self.headers.pop(header, None)
                 self.headers["X-Rejection-Reason"] = "deadline"
                 self.metrics.rejected["deadline"] += 1
-                self.metrics.timeouts["request"] += 1
+                self.metrics.timeouts["response_prepare"] += 1
             self.metrics.finished(self.rid, self.status, self.span)
         return await super().prepare(request)
 
@@ -90,7 +92,6 @@ class Routes:
             self.metrics.error("input", type(prediction).__name__)
             return web.Response(status=422, headers={"X-Rejection-Reason": "invalid_prediction"})
         if isinstance(prediction, ModelError):
-            self.metrics.error("model", type(prediction).__name__)
             return web.Response(status=500, headers={"X-Rejection-Reason": "internal_model_error"})
         if prediction is None:
             return web.Response(status=400)
@@ -109,10 +110,13 @@ class Routes:
             return web.Response(status=400)
         try:
             response = await self.respond(request, rid, span)
+        except asyncio.CancelledError:
+            self.metrics.cancelled += 1
+            raise
         except Busy as exc:
             reason = exc.reason
             if reason == "deadline":
-                self.metrics.timeouts["queue"] += 1
+                self.metrics.timeouts[exc.stage] += 1
         else:
             reasons = {
                 400: "invalid_jpeg",

@@ -6,7 +6,7 @@ from time import monotonic
 from admission import Admission, Busy, RetryBudget, retry_budget
 from engine import Engine, FatalInferenceError
 from metrics import Metrics
-from pose_decode import DeviceError
+from pose_decode import DeviceError, ModelError
 from timing import stages
 
 
@@ -76,11 +76,11 @@ class Batcher:
         now = monotonic()
         remaining = request_deadline - now
         if remaining <= 0:
-            raise Busy("deadline")
+            raise Busy("deadline", "admission")
         probe = self.predicted_rejections >= 3
         if self.active and remaining < self.estimate(now) and not probe:
             self.predicted_rejections += 1
-            raise Busy("deadline")
+            raise Busy("deadline", "admission")
         direct = not self.active and len(self.queue.pending) < self.size
         reply = self.queue.admit(
             body,
@@ -134,7 +134,7 @@ class Batcher:
 
             deadlines = [job.request_deadline for job in jobs.values()]
             timers = [
-                loop.call_at(deadline, self.deliver, reply, Busy("deadline"))
+                loop.call_at(deadline, self.deliver, reply, Busy("deadline", "execution"))
                 for reply, deadline in zip(replies, deadlines, strict=True)
                 if isfinite(deadline)
             ]
@@ -175,8 +175,14 @@ class Batcher:
                 end = monotonic()
                 self.durations.append((end, end - start))
             for reply, prediction in zip(jobs, predictions, strict=True):
+                if isinstance(prediction, (DeviceError, ModelError)):
+                    kind = type(prediction).__name__
+                    self.metrics.error("model", kind)
+                    self.metrics.errors += 1
+                    self.metrics.last_error = kind
                 self.deliver(reply, prediction)
             if getattr(self.engine, "fatal_model_error", False):
+                self.metrics.error("supervisor", "FatalInferenceError")
                 raise FatalInferenceError(
                     "consecutive model failures"
                 ) from self.engine.failure_cause

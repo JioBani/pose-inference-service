@@ -13,7 +13,6 @@ class DetectorPolicy:
     enabled: bool
     forced: str
     window: int
-    quiet: int
     enter_ratio: float
     leave_ratio: float
     min_fp32: int
@@ -21,19 +20,17 @@ class DetectorPolicy:
 
     @classmethod
     def from_env(cls) -> "DetectorPolicy":
-        enter = float(os.getenv("DET_FP16_ENTER_RATIO", "1.25"))
-        leave = float(os.getenv("DET_FP16_EXIT_RATIO", "0.9"))
+        enter = float(os.getenv("DET_FP16_ENTER_RATIO", "1.10"))
+        leave = float(os.getenv("DET_FP16_EXIT_RATIO", "0.95"))
         if not (isfinite(enter) and 0 < leave < enter):
             raise ValueError("DET_FP16_EXIT_RATIO must be positive and below DET_FP16_ENTER_RATIO")
         window = integer("DET_FP16_WINDOW_S", 5)
-        quiet = integer("DET_FP16_QUIET_S", 10)
-        if max(window, quiet) > 300:
+        if window > 300:
             raise ValueError("detector signal windows must be at most 300 seconds")
         return cls(
             flag("OVERLOAD_DET_FP16"),
             choice("FORCE_DET_PRECISION", "", ("", "fp32", "fp16")),
             window,
-            quiet,
             enter,
             leave,
             integer("DET_FP16_MIN_FP32_S", 5, 0),
@@ -50,7 +47,7 @@ class DetectorControl:
         self.disabled = False
         self.capacity = 0.0
         self.samples = deque(maxlen=32)
-        self.slots = [[-1, 0, 0] for _ in range(max(policy.window, policy.quiet) + 1)]
+        self.slots = [[-1, 0, 0] for _ in range(policy.window + 1)]
 
     def observe(self, *, eviction: bool = False) -> None:
         now = self.clock()
@@ -63,9 +60,13 @@ class DetectorControl:
         slot[2 if eviction else 1] += 1
 
     def completed_fp32(self, successes: int, seconds: float) -> None:
-        if not self.half and successes and seconds > 0:
+        if not self.half and successes == 4 and seconds > 0:
             self.samples.append((successes, seconds))
             self.capacity = sum(n for n, _ in self.samples) / sum(t for _, t in self.samples)
+
+    @property
+    def ready(self) -> bool:
+        return len(self.samples) == self.samples.maxlen
 
     def signal(self, now: float) -> dict:
         end = int(now)
@@ -93,7 +94,7 @@ class DetectorControl:
             requested = policy.forced == "fp16"
             reason = "forced"
         else:
-            if not policy.enabled or not self.capacity:
+            if not policy.enabled or not self.ready:
                 return None
             stay = policy.min_fp16 if self.half else policy.min_fp32
             if now - self.changed < stay:
@@ -101,9 +102,8 @@ class DetectorControl:
             signal = self.signal(now)
             rps = signal["ingress_rps"]
             if self.half:
-                quiet = now - self.last_eviction >= policy.quiet
-                requested = not (quiet or rps < policy.leave_ratio * self.capacity)
-                reason = "no_evictions" if quiet else "low_ingress"
+                requested = rps >= policy.leave_ratio * self.capacity
+                reason = "low_ingress"
             else:
                 requested = (
                     all(signal["evictions_by_second"]) and rps >= policy.enter_ratio * self.capacity

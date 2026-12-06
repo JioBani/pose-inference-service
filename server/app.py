@@ -24,6 +24,8 @@ def application(stream=None, capture_native: bool = False) -> web.Application:
     model = ModelOptions.from_env(config.precision)
     policy = DetectorPolicy.from_env()
     switching = policy.enabled or bool(policy.forced)
+    if policy.enabled and config.policy == "fifo":
+        raise ValueError("automatic detector precision requires QUEUE_POLICY=lifo")
     if switching and config.precision != "fp32":
         raise ValueError("adaptive and forced detector precision require PRECISION=fp32")
     if model.det_fastpath and (
@@ -89,8 +91,11 @@ def application(stream=None, capture_native: bool = False) -> web.Application:
     prepare = engine.start_input if isinstance(engine, RealBackend) and engine.prefetch else None
     queue = Admission(config.capacity, config.deadline, config.policy, prepare, config.batch)
     metrics = Metrics(config.log_profile, config.backend, stream)
+    if isinstance(engine, RealBackend):
+        engine.on_fp32_sample = metrics.fp32_b4_seconds.append
+        engine.control = metrics.calibration = DetectorControl(policy)
     if isinstance(engine, RealBackend) and switching:
-        engine.control = metrics.control = DetectorControl(policy)
+        metrics.control = engine.control
         engine.on_transition = metrics.detector_transition
         queue.on_evict = lambda: engine.control.observe(eviction=True)
     if capture_native:
