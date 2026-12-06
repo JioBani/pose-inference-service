@@ -116,7 +116,6 @@ Resources:
             - {Name: LOG_PROFILE, Value: "verbose"}
             - {Name: DET_FASTPATH, Value: "1"}
             - {Name: POSE_DECODE_FAST, Value: "1"}
-            - {Name: PIPELINE_PREFETCH, Value: "0"}
           Essential: true
           User: "10001:10001"
           ReadonlyRootFilesystem: true
