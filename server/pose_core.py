@@ -2,54 +2,23 @@
 
 import json
 import os
-import time
-from contextlib import contextmanager
 from pathlib import Path
 from time import monotonic
 
 import numpy as np
 from admission import Busy, RetryBudget
 from config import ModelOptions, flag
-from detector import (
-    batch_boxes,
-    cpu_detector_postprocess,
-    fast_detector,
-    person_box,
-    selected_box,
-)
-from pose_cli import FileBatches
+from detector import fast_detector, person_box
 from pose_decode import (
     DeviceError,
     ModelError,
     SingleImageOOM,
-    batch_decode,
-    coordinates,
     device_error,
     error_location,
     fast_pose_decode,
     pose_row,
 )
-from preprocess import Prepared
 from timing import active_stage
-
-__all__ = [
-    "PoseCore",
-    "Prepared",
-    "batch_boxes",
-    "cpu_detector_postprocess",
-    "fast_detector",
-    "person_box",
-    "selected_box",
-    "batch_decode",
-    "coordinates",
-    "fast_pose_decode",
-    "FileBatches",
-    "service_predict",
-    "stage",
-    "main",
-]
-
-PRECISIONS = ("fp32",)
 
 
 def service_predict(predict, images, cuda, budget: RetryBudget | None = None, indices=None):
@@ -131,21 +100,6 @@ def use_channels_last(model):
     model.data_preprocessor.register_forward_hook(format_input)
 
 
-@contextmanager
-def stage(measurements, name):
-    if measurements is None:
-        with active_stage(name):
-            yield
-        return
-    import torch
-
-    torch.cuda.synchronize()
-    start = time.perf_counter()
-    yield
-    torch.cuda.synchronize()
-    measurements[name] = (time.perf_counter() - start) * 1000
-
-
 def configure_cuda(torch) -> None:
     limit = os.getenv("GPU_MEM_LIMIT_MB")
     if limit is not None:
@@ -157,14 +111,12 @@ def configure_cuda(torch) -> None:
         torch.cuda.set_per_process_memory_fraction(budget / total, 0)
         print(json.dumps(dict(event="allocator_limit", bytes=budget, free_bytes=free)), flush=True)
     torch.backends.cudnn.benchmark = flag("CUDNN_BENCHMARK")
-    torch.backends.cudnn.allow_tf32 = flag("CUDNN_ALLOW_TF32")
-    torch.backends.cuda.matmul.allow_tf32 = flag("MATMUL_ALLOW_TF32")
+    torch.backends.cudnn.allow_tf32 = False
+    torch.backends.cuda.matmul.allow_tf32 = False
 
 
 class PoseCore:
-    def __init__(self, precision: str):
-        if precision not in PRECISIONS:
-            raise ValueError("PRECISION")
+    def __init__(self):
         import torch
 
         configure_cuda(torch)
@@ -180,40 +132,26 @@ class PoseCore:
         det_config = Path(mmdet.__file__).parent / ".mim/configs/rtmdet/rtmdet_x_8xb32-300e_coco.py"
         pose_config = "/opt/mmpose/projects/rtmpose3d/configs/rtmw3d-x_8xb32_cocktail14-384x288.py"
         self.detector = init_detector(
-            os.getenv("DET_CONFIG", str(det_config)),
-            os.getenv(
-                "DET_WEIGHTS", "/models/rtmdet_x_8xb32-300e_coco_20220715_230555-cc79b9ae.pth"
-            ),
+            str(det_config),
+            "/models/rtmdet_x_8xb32-300e_coco_20220715_230555-cc79b9ae.pth",
             device="cuda:0",
         )
         transforms = get_test_pipeline_cfg(self.detector.cfg.copy())
         transforms[0].type = "mmdet.LoadImageFromNDArray"
         self.det_transform = Compose(transforms)
-        self.sync_reduce = options.sync_reduce
         self.pose = init_model(
-            os.getenv("POSE_CONFIG", pose_config),
-            os.getenv(
-                "POSE_WEIGHTS", "/models/rtmw3d-x_8xb64_cocktail14-384x288-b0a0eab7_20240626.pth"
-            ),
+            pose_config,
+            "/models/rtmw3d-x_8xb64_cocktail14-384x288-b0a0eab7_20240626.pth",
             device="cuda:0",
             cfg_options={"model.test_cfg.flip_test": False, "model.backbone.init_cfg": None},
         )
         self.pose_transform = Compose(self.pose.cfg.test_dataloader.dataset.pipeline)
-        self.configure(options, os.getenv("DET_CONFIG", str(det_config)) == str(det_config))
+        self.configure(options)
 
-    def configure(self, options: ModelOptions, reference_detector: bool) -> None:
-        self.fastpath_audit: list[dict] = []
+    def configure(self, options: ModelOptions) -> None:
         if options.det_fastpath:
-            if self.sync_reduce or not reference_detector:
-                raise ValueError("DET_FASTPATH requires a reference detector with FP32 head")
             head = self.detector.bbox_head
-            head.predict_by_feat = fast_detector(head, options.compare_boxes, self.fastpath_audit)
-        if self.sync_reduce:
-            if not reference_detector:
-                raise ValueError("SYNC_REDUCE requires the reference FP32 detector")
-            head = self.detector.bbox_head
-            head.predict_by_feat = cpu_detector_postprocess(head.predict_by_feat)
-            self.pose.head.decode = batch_decode(self.pose.head.decode)
+            head.predict_by_feat = fast_detector(head)
         if options.fast_decode:
             self.pose.head.decode = fast_pose_decode(self.pose.head.decoder)
         if options.layout in {"det", "both"}:
@@ -221,34 +159,24 @@ class PoseCore:
         if options.layout in {"pose", "both"}:
             use_channels_last(self.pose)
 
-    def prepare_images(self, images: list[np.ndarray]) -> list[Prepared]:
-        samples = [self.det_transform(dict(img=image, img_id=i)) for i, image in enumerate(images)]
-        return [Prepared(image, sample) for image, sample in zip(images, samples, strict=True)]
-
-    def predict(self, images: list, timings: dict | None = None) -> list[dict]:
+    def predict(self, images: list) -> list[dict]:
         import torch
         from mmengine.dataset import pseudo_collate
 
         with torch.no_grad():
-            with stage(timings, "det_pipeline"):
-                if isinstance(images[0], Prepared):
-                    prepared = images
-                    images = [p.image for p in prepared]
-                    for i, p in enumerate(prepared):
-                        p.sample["data_samples"].set_metainfo(dict(img_id=i))
-                else:
-                    prepared = self.prepare_images(images)
-                inputs = pseudo_collate([p.sample for p in prepared])
-            with stage(timings, "det_test_step_including_data_preprocessor"):
-                detections = self.detector.test_step(inputs)
-            with stage(timings, "select_boxes"):
-                boxes = (
-                    batch_boxes(detections, images)
-                    if self.sync_reduce
-                    else [person_box(d, image) for d, image in zip(detections, images, strict=True)]
+            with active_stage("det_pipeline"):
+                inputs = pseudo_collate(
+                    [
+                        self.det_transform(dict(img=image, img_id=i))
+                        for i, image in enumerate(images)
+                    ]
                 )
+            with active_stage("det_test_step_including_data_preprocessor"):
+                detections = self.detector.test_step(inputs)
+            with active_stage("select_boxes"):
+                boxes = [person_box(d, image) for d, image in zip(detections, images, strict=True)]
             del inputs, detections
-            with stage(timings, "pose_pipeline"):
+            with active_stage("pose_pipeline"):
                 batch = []
                 for image, box in zip(images, boxes):
                     sample = dict(self.pose.dataset_meta)
@@ -257,19 +185,9 @@ class PoseCore:
                     )
                     batch.append(self.pose_transform(sample))
                 inputs = pseudo_collate(batch)
-            with stage(timings, "pose_test_step_including_data_preprocessor"):
+            with active_stage("pose_test_step_including_data_preprocessor"):
                 poses = self.pose.test_step(inputs)
-            with stage(timings, "postprocess"):
+            with active_stage("postprocess"):
                 if len(poses) != len(images):
                     raise ValueError("Pose batch size mismatch")
                 return [pose_row(p) for p in poses]
-
-
-def main() -> None:
-    from pose_cli import main as run_cli
-
-    run_cli(PoseCore, PRECISIONS, stage)
-
-
-if __name__ == "__main__":
-    main()

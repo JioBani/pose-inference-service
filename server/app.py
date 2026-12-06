@@ -4,13 +4,12 @@ import os
 import socket
 import sys
 from dataclasses import asdict
-from importlib.util import find_spec
 
 from admission import Admission
 from aiohttp import web
 from batching import Batcher
 from config import Config, ModelOptions, flag, integer
-from engine import FakeBackend, RealBackend
+from engine import Engine, FakeBackend, RealBackend
 from http_routes import Routes
 from lifecycle import Lifecycle
 from metrics import Metrics
@@ -18,52 +17,26 @@ from metrics import Metrics
 METRICS = web.AppKey("metrics", Metrics)
 
 
-def application(stream=None, capture_native: bool = False) -> web.Application:
-    config = Config.from_env()
-    model = ModelOptions.from_env()
-    if model.det_fastpath and (model.sync_reduce or "DET_CONFIG" in os.environ):
-        raise ValueError("DET_FASTPATH requires reference FP32 with SYNC_REDUCE off")
-    if model.sync_reduce and "DET_CONFIG" in os.environ:
-        raise ValueError("SYNC_REDUCE requires the reference FP32 detector")
-    settings = {
+def startup_settings(config: Config) -> dict:
+    return {
         **asdict(config),
-        **asdict(model),
+        **asdict(ModelOptions.from_env()),
         "port": integer("PORT", 8080),
         "host": os.getenv("HOST", "0.0.0.0"),
-        **{
-            k: flag(k)
-            for k in (
-                "PIPELINE_PREFETCH",
-                "CUDNN_BENCHMARK",
-                "CUDNN_ALLOW_TF32",
-                "MATMUL_ALLOW_TF32",
-            )
-        },
+        "CUDNN_BENCHMARK": flag("CUDNN_BENCHMARK"),
         "GPU_MEM_LIMIT_MB": integer("GPU_MEM_LIMIT_MB", 1)
         if "GPU_MEM_LIMIT_MB" in os.environ
         else None,
     }
-    settings.update(
-        {
-            k: os.environ[k]
-            for k in ("DET_CONFIG", "POSE_CONFIG", "DET_WEIGHTS", "POSE_WEIGHTS")
-            if k in os.environ
-        }
-    )
-    middlewares = []
-    route_type = Routes
-    if config.backend == "mock":
-        if find_spec("mock_engine") is None:
-            raise ValueError("ENGINE=mock requires the mock test image")
-        from mock_engine import MockEngine, MockRoutes
 
-        engine = MockEngine(config)
-        route_type = MockRoutes
-        middlewares.append(engine.transport)
-    elif config.backend == "real":
-        engine = RealBackend(
-            config.threads, config.precision, config.error_limit, config.model_timeout
-        )
+
+def application(stream=None, capture_native: bool = False) -> web.Application:
+    if os.getenv("ENGINE", "real") != "real":
+        raise ValueError("ENGINE requires the mock test image")
+    config = Config.from_env()
+    settings = startup_settings(config)
+    if config.backend == "real":
+        engine = RealBackend(config.threads, config.error_limit, config.model_timeout)
     else:
         settings.update(
             STARTUP_MS=integer("STARTUP_MS", 0, 0), FAKE_BATCH_MS=integer("FAKE_BATCH_MS", 10, 0)
@@ -73,8 +46,20 @@ def application(stream=None, capture_native: bool = False) -> web.Application:
             settings["STARTUP_MS"] / 1000,
             settings["FAKE_BATCH_MS"] / 1000,
         )
-    prepare = engine.start_input if isinstance(engine, RealBackend) and engine.prefetch else None
-    queue = Admission(config.capacity, config.deadline, config.policy, prepare, config.batch)
+    queue = Admission(config.capacity, config.deadline, config.policy)
+    return service(config, engine, queue, settings, stream, capture_native)
+
+
+def service(
+    config: Config,
+    engine: Engine,
+    queue: Admission,
+    settings: dict,
+    stream,
+    capture_native: bool,
+    route_type: type[Routes] = Routes,
+    middlewares=(),
+) -> web.Application:
     metrics = Metrics(config.log_profile, config.backend, stream)
     if capture_native:
         metrics.native.capture()
@@ -94,7 +79,7 @@ def application(stream=None, capture_native: bool = False) -> web.Application:
     return app
 
 
-if __name__ == "__main__":
+def main(factory=application):
     # Native codecs and model libraries write outside the service log rate limiter.
     with os.fdopen(os.dup(sys.stdout.fileno()), "w", buffering=1) as stream:
         app = None
@@ -102,7 +87,7 @@ if __name__ == "__main__":
             port = integer("PORT", 8080)
             if port > 65535:
                 raise ValueError("PORT exceeds 65535")
-            app = application(stream, capture_native=True)
+            app = factory(stream, capture_native=True)
             web.run_app(
                 app,
                 host=os.getenv("HOST", "0.0.0.0"),
@@ -122,3 +107,7 @@ if __name__ == "__main__":
             else:
                 asyncio.run(app[METRICS].event(event, cause=str(exc)))
             sys.exit(code)
+
+
+if __name__ == "__main__":
+    main()

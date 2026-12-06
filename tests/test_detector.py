@@ -29,8 +29,7 @@ class DetectorTests(unittest.TestCase):
         )
         core = PoseCore.__new__(PoseCore)
         core.detector = SimpleNamespace(bbox_head=head)
-        core.sync_reduce = False
-        core.configure(ModelOptions("off", True, False, False, False), True)
+        core.configure(ModelOptions("off", True, False))
         values = torch.tensor([[[[2.0, -2.0]]]], dtype=torch.float32)
         levels = (values,)
         distances = (levels[0].new_tensor([1, 1, 4, 5]).reshape(1, 4, 1, 1).expand(1, 4, 1, 2),)

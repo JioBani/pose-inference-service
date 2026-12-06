@@ -14,7 +14,6 @@ from lifecycle import Lifecycle
 from metrics import Metrics
 from pose_core import service_predict
 from pose_decode import DeviceError, ModelError, SingleImageOOM
-from preprocess import Prepared
 from timing import active_stage
 
 
@@ -79,8 +78,7 @@ class SplitTests(unittest.TestCase):
 
 class SupervisorTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.engine = RealBackend(1, "fp32", error_limit=2)
-        self.engine.prefetch = False
+        self.engine = RealBackend(1, error_limit=2)
         self.addCleanup(self.engine.close)
         self.engine.prepare = AsyncMock()
         self.engine.core = SimpleNamespace(
@@ -146,7 +144,7 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         self.engine.core.predict = Mock(side_effect=MemoryError("allocation"))
         small = np.zeros((2, 2, 3), dtype=np.uint8)
         phone = np.broadcast_to(np.uint8(0), (4000, 6000, 3))
-        for image in (phone, Prepared(phone, {})):
+        for image in (phone, phone.transpose(1, 0, 2)):
             with patch.object(
                 self.engine, "decode_batch", AsyncMock(side_effect=lambda _, image=image: [image])
             ):
@@ -182,9 +180,8 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.engine.failure_cause, driver_error)
         self.assertIsNotNone(driver_error.__traceback__)
 
-    async def test_prefetch_model_failure_counts_at_any_size(self):
-        self.engine.prefetch = True
-        self.engine.core.prepare_images = Mock(side_effect=ValueError("invalid model output"))
+    async def test_model_failure_counts_at_any_size(self):
+        self.engine.core.predict = Mock(side_effect=ValueError("invalid model output"))
         for shape, expected in (((4000, 6000, 3), 1), ((10, 10, 3), 2)):
             with patch("engine.decode", return_value=np.broadcast_to(np.uint8(0), shape)):
                 (failure,) = await self.engine.predict([b"valid"])

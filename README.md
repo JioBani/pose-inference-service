@@ -23,7 +23,7 @@ docker run --rm --network none --read-only --tmpfs /tmp --user 10001:10001 --cap
 ruff check . && ruff format --check .
 ```
 
-The CPU suite sends JPEGs over HTTP and checks IDs, coordinates, admission limits, deadlines and model failures with a deterministic model. For standalone CPU HTTP tests, build `server/Dockerfile` and run with `BACKEND=fake`.
+The CPU suite sends JPEGs over HTTP and checks IDs, coordinates, admission limits, deadlines and model failures with a deterministic model. Use the production image with `BACKEND=fake` for a standalone CPU HTTP test.
 
 ## HTTP API
 
@@ -44,17 +44,15 @@ A 200 response contains the same ID in `request_id`, 133 image-space `[x, y]` pa
 |---|---|---|
 | `HOST`, `PORT` | `0.0.0.0`, `8080` | HTTP listen address and port |
 | `BACKEND`, `PRECISION` | `real`, `fp32` | The GPU backend runs both models in FP32. Selecting `BACKEND=fake` explicitly produces synthetic responses and a startup warning. |
-| `ENGINE` | Unset | Leave unset to use `BACKEND`. An explicit `ENGINE=real` takes precedence. `ENGINE=mock` requires a separate test extension and exits with configuration error 2 in this image. |
 | `CUDNN_BENCHMARK`, `CHANNELS_LAST` | `0`, `off` | Set the first to `1` for cuDNN convolution autotuning. Set the second to `det`, `pose` or `both` for channels-last model weights and inputs. Either option can change keypoint values. |
 | `BATCH_SIZE`, `BATCH_WAIT_MS` | 4, 0 ms | Maximum batch size and batching delay |
 | `QUEUE_POLICY`, `QUEUE_LIMIT`, `QUEUE_TIMEOUT_MS` | `lifo`, 4, 500 ms | Queue order (`fifo` or `lifo`), maximum pending jobs and queue deadline |
 | `MAX_BODY_BYTES`, `MAX_IMAGE_PIXELS`, `MAX_RECEIVING` | 67,108,864 bytes, 108,000,000 pixels, 16 requests | Encoded size, decoded image area and simultaneous body reads |
 | `MODEL_TIMEOUT_MS`, `MODEL_ERROR_LIMIT` | 10,000 ms, 3 | After warm-up, a timed-out batch or consecutive CUDA or internal model failures makes the service unhealthy and triggers a nonzero exit. |
 | `GPU_MEM_LIMIT_MB` | Unset | Optional PyTorch allocator cap in MiB, further limited to 70% of free GPU memory at model initialization when set |
-| `REQUEST_DEADLINE_MS`, `RECEIVE_TIMEOUT_MS` | 10,000 ms, 10,000 ms | Budget from receipt of the request headers and maximum body upload time. |
+| `REQUEST_DEADLINE_MS`, `RECEIVE_TIMEOUT_MS` | 10,000 ms, 10,000 ms | Budget from HTTP handler entry and maximum body upload time. |
 | `STARTUP_TIMEOUT_MS` | 110,000 ms | Maximum time for model load and warm-up before a nonzero exit. The deployed service grants a 120-second health grace period. |
 | `LOG_PROFILE` | `verbose` | Structured summary every 10 seconds with the three slowest requests. `normal` emits a summary every 30 seconds. Stage times are batch wall times on the host. GPU statistics are sampled when NVML is available. |
-| `PIPELINE_PREFETCH` | 0 | Prepare accepted JPEGs for the next batch on CPU while the GPU processes the current batch. Batch output order and request IDs are preserved. |
 | `DET_FASTPATH`, `POSE_DECODE_FAST` | 1, 1 (reference FP32) | Optional FP32 person selection and batched pose decoding. Validate coordinates before enabling either. |
 
 The lightweight CPU environment skips the detector model test if its dependencies are absent. Run the full suite in the production image with zero skips.

@@ -3,18 +3,6 @@ import traceback
 import numpy as np
 
 
-def batch_decode(original):
-    def decode(outputs):
-        import torch
-
-        # One transfer for x/y/z. Keep the reference CPU decoder and its tie rules.
-        widths = [axis.shape[-1] for axis in outputs]
-        packed = torch.cat(outputs, dim=-1).detach().cpu()
-        return original(packed.split(widths, dim=-1))
-
-    return decode
-
-
 def fast_pose_decode(codec):
     import torch
     from mmengine.structures import InstanceData

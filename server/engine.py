@@ -6,16 +6,14 @@ from typing import Protocol
 
 import numpy as np
 from admission import retry_budget
-from config import flag
 from pose_decode import (
     DeviceError,
-    InvalidPrediction,
     ModelError,
     SingleImageOOM,
     device_error,
     error_location,
 )
-from preprocess import Prepared, cv2, decode
+from preprocess import cv2, decode
 from timing import active_stage
 
 
@@ -30,8 +28,6 @@ class Engine(Protocol):
 
 
 class ImageBackend:
-    prefetch = False
-
     def __init__(self, threads: int):
         cv2.setNumThreads(1)
         self.pool = ThreadPoolExecutor(threads)
@@ -68,10 +64,8 @@ class FakeBackend(ImageBackend):
 
 
 class RealBackend(ImageBackend):
-    def __init__(self, threads: int, precision: str, error_limit: int = 3, timeout: float = 10):
+    def __init__(self, threads: int, error_limit: int = 3, timeout: float = 10):
         super().__init__(threads)
-        self.prefetch = flag("PIPELINE_PREFETCH")
-        self.precision = precision
         self.worker = ThreadPoolExecutor(1)
         self.core = None
         self.error_limit = error_limit
@@ -83,7 +77,7 @@ class RealBackend(ImageBackend):
         from pose_core import PoseCore
 
         start = monotonic()
-        core = PoseCore(self.precision)
+        core = PoseCore()
         loaded = monotonic()
         warmup = core.predict([np.zeros((480, 640, 3), dtype=np.uint8)])
         if len(warmup) != 1 or not isinstance(warmup[0], dict):
@@ -93,20 +87,6 @@ class RealBackend(ImageBackend):
 
     async def prepare(self) -> None:
         self.core = await asyncio.get_running_loop().run_in_executor(self.worker, self.load)
-
-    def start_input(self, body: bytes | bytearray) -> asyncio.Future:
-        def prepare_one():
-            image = decode(body)
-            if not isinstance(image, np.ndarray):
-                return image
-            try:
-                return self.core.prepare_images([image])[0]
-            except InvalidPrediction as exc:
-                return exc
-            except (ValueError, RuntimeError, cv2.error) as exc:
-                return ModelError(error_location(exc))
-
-        return asyncio.get_running_loop().run_in_executor(self.pool, prepare_one)
 
     async def predict(self, bodies: list) -> list:
         try:
@@ -118,13 +98,8 @@ class RealBackend(ImageBackend):
         from pose_core import service_predict
 
         with active_stage("decode"):
-            if self.prefetch:
-                images = await asyncio.gather(
-                    *(b if isinstance(b, asyncio.Future) else self.start_input(b) for b in bodies)
-                )
-            else:
-                images = await self.decode_batch(bodies)
-        valid = [i for i, image in enumerate(images) if isinstance(image, (Prepared, np.ndarray))]
+            images = await self.decode_batch(bodies)
+        valid = [i for i, image in enumerate(images) if isinstance(image, np.ndarray)]
         if not valid:
             self.record_batch(images, images)
             return images
@@ -156,8 +131,7 @@ class RealBackend(ImageBackend):
 
     @staticmethod
     def input_pixels(image) -> int:
-        pixels = image.image if isinstance(image, Prepared) else image
-        return pixels.shape[0] * pixels.shape[1] if pixels.ndim >= 2 else 0
+        return image.shape[0] * image.shape[1] if image.ndim >= 2 else 0
 
     @property
     def fatal_model_error(self) -> bool:

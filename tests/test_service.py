@@ -85,9 +85,6 @@ class CpuModel:
     class cuda:
         OutOfMemoryError = MemoryError
 
-    def __init__(self, precision):
-        pass
-
     def predict(self, images):
         rows = []
         for image in images:
@@ -541,9 +538,9 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.app[app.METRICS].timeouts["response_prepare"], 1)
 
     async def test_internal_batch_error_counted_once_without_retry(self):
-        engine = RealBackend(1, "fp32", error_limit=2)
+        engine = RealBackend(1, error_limit=2)
         self.addCleanup(engine.close)
-        engine.core = CpuModel("fp32")
+        engine.core = CpuModel()
         with patch.object(
             engine.core, "predict", side_effect=ValueError("Pose batch size mismatch")
         ) as predict:
@@ -701,7 +698,7 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(json.loads(proc.stdout)["event"], "config_error")
 
     def test_deployment_defaults(self):
-        from config import Config, ModelOptions, flag
+        from config import Config, ModelOptions
 
         with patch.dict(os.environ, {}, clear=True):
             config = Config.from_env()
@@ -715,7 +712,8 @@ class StartupTests(unittest.TestCase):
             self.assertEqual(config.log_profile, "verbose")
             self.assertTrue(ModelOptions.from_env().det_fastpath)
             self.assertTrue(ModelOptions.from_env().fast_decode)
-            self.assertFalse(flag("PIPELINE_PREFETCH"))
+            with patch.dict(os.environ, PIPELINE_PREFETCH="ignored"):
+                self.assertNotIn("PIPELINE_PREFETCH", app.startup_settings(Config.from_env()))
 
     def test_invalid_settings_report_key_before_start(self):
         for env, name in (

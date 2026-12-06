@@ -41,7 +41,7 @@ class Receivers:
 
 @dataclass
 class Job:
-    body: bytearray | bytes | asyncio.Future
+    body: bytearray | bytes
     arrival: float
     timer: asyncio.TimerHandle
     span: dict | None
@@ -56,14 +56,9 @@ class Admission:
         capacity: int,
         deadline: float,
         policy: str,
-        prepare: Callable | None = None,
-        prefetch_limit: int = 0,
     ):
         self.capacity = capacity
         self.deadline = deadline
-        self.prepare = prepare
-        self.prefetch_limit = prefetch_limit
-        self.preparing: set[asyncio.Future] = set()
         self.newest = policy == "lifo"
         self.pending: OrderedDict[asyncio.Future, Job] = OrderedDict()
         self.changed = asyncio.Event()
@@ -89,15 +84,6 @@ class Admission:
             self.reject(next(iter(self.pending)), "evicted")
         loop = asyncio.get_running_loop()
         arrival = loop.time()
-        if (
-            self.prepare
-            and len(self.preparing) < self.prefetch_limit
-            and sum(isinstance(job.body, asyncio.Future) for job in self.pending.values())
-            < self.prefetch_limit
-        ):
-            body = self.prepare(body)
-            self.preparing.add(body)
-            body.add_done_callback(self.preparing.discard)
         reply = loop.create_future()
         timer = loop.call_at(
             min(arrival + self.deadline, request_deadline), self.reject, reply, "deadline"

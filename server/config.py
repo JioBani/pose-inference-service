@@ -51,8 +51,8 @@ class Config:
     @classmethod
     def from_env(cls) -> "Config":
         config = cls(
-            backend=choice("ENGINE", "real", ("real", "mock"))
-            if "ENGINE" in os.environ
+            backend="real"
+            if os.getenv("ENGINE") == "real"
             else choice("BACKEND", "real", ("real", "fake")),
             precision=choice("PRECISION", "fp32", ("fp32",)),
             threads=integer("CPU_THREADS", 4),
@@ -83,9 +83,7 @@ class Config:
 class ModelOptions:
     layout: str
     det_fastpath: bool
-    compare_boxes: bool
     fast_decode: bool
-    sync_reduce: bool
 
     @classmethod
     def from_env(cls) -> "ModelOptions":
@@ -94,11 +92,6 @@ class ModelOptions:
             raise ValueError("CHANNELS_LAST")
         return cls(
             layout,
-            flag(
-                "DET_FASTPATH",
-                not flag("SYNC_REDUCE") and "DET_CONFIG" not in os.environ,
-            ),
-            flag("DET_FASTPATH_COMPARE"),
+            flag("DET_FASTPATH", True),
             flag("POSE_DECODE_FAST", True),
-            flag("SYNC_REDUCE"),
         )

@@ -15,39 +15,7 @@ def selected_box(instances, shape):
     return np.array([0, 0, width, height], dtype=np.float32)
 
 
-def batch_boxes(predictions, images):
-    import torch
-
-    rows = []
-    for prediction, image in zip(predictions, images, strict=True):
-        instances = prediction.pred_instances
-        h, w = image.shape[:2]
-        fallback = instances.bboxes.new_tensor([0, 0, w, h])
-        if instances.scores.numel():
-            valid = (instances.labels == 0) & (instances.scores >= 0.3)
-            index = instances.scores.masked_fill(~valid, -torch.inf).argmax().reshape(1)
-            best = instances.bboxes.index_select(0, index)[0]
-            fallback = torch.where(valid.any(), best, fallback)
-        rows.append(fallback)
-    return torch.stack(rows).float().cpu().numpy()
-
-
-def cpu_detector_postprocess(original):
-    def predict(scores, boxes, **kwargs):
-        import torch
-
-        # RTMDet-x emits two tuples of FP32 feature levels. Move them at one
-        # boundary, then run the reference filtering and class-wise NMS on CPU.
-        levels = (*scores, *boxes)
-        widths = [v.numel() for v in levels]
-        flat = torch.cat([v.flatten() for v in levels]).detach().cpu()
-        restored = [v.view(ref.shape) for v, ref in zip(flat.split(widths), levels, strict=True)]
-        return original(tuple(restored[: len(scores)]), tuple(restored[len(scores) :]), **kwargs)
-
-    return predict
-
-
-def fast_detector(head, compare, audit):
+def fast_detector(head):
     """Return the service's best-person selection, retaining reference fallback."""
     import torch
     from mmengine.structures import InstanceData
@@ -94,19 +62,17 @@ def fast_detector(head, compare, audit):
             .cpu()
         )
         fallback = [i for i in range(batch) if not rows[i, 5]]
-        check = list(range(batch)) if compare else fallback
         reference = {}
-        if check:
-            indices = torch.tensor(check, device=scores[0].device)
+        if fallback:
+            indices = torch.tensor(fallback, device=scores[0].device)
             selected = original(
                 tuple(s.index_select(0, indices) for s in scores),
                 tuple(d.index_select(0, indices) for d in distances),
-                batch_img_metas=[batch_img_metas[i] for i in check],
+                batch_img_metas=[batch_img_metas[i] for i in fallback],
                 rescale=True,
             )
-            reference = dict(zip(check, selected, strict=True))
+            reference = dict(zip(fallback, selected, strict=True))
         predictions = []
-        audit.clear()
         for i, row in enumerate(rows):
             if i in fallback:
                 result = reference[i]
@@ -117,18 +83,6 @@ def fast_detector(head, compare, audit):
                     scores=row[4:5][:n],
                     labels=torch.zeros(n, dtype=torch.long),
                 )
-            record = dict(fallback=i in fallback)
-            if compare:
-                shape = batch_img_metas[i]["ori_shape"][:2]
-                candidate, ref = (selected_box(x, shape) for x in (result, reference[i]))
-                if not (np.isfinite(candidate).all() and np.isfinite(ref).all()):
-                    raise ValueError("non-finite fastpath comparison")
-                record.update(
-                    box=candidate.tolist(),
-                    reference=ref.tolist(),
-                    max_abs_px=float(np.max(np.abs(candidate - ref))),
-                )
-            audit.append(record)
             predictions.append(result)
         return predictions
 

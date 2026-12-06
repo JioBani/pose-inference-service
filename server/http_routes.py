@@ -10,8 +10,6 @@ from metrics import Metrics
 from pose_decode import InvalidPrediction, ModelError
 from preprocess import Oversize
 
-RECEIVE_STARTED = web.RequestKey("receive_started", float)
-
 
 class PredictionResponse(web.Response):
     def __init__(self, rid: str, prediction: dict, deadline: float, span: dict, metrics: Metrics):
@@ -49,11 +47,8 @@ class Routes:
             status=200 if self.batcher.ready else 503, headers={"X-Backend": self.config.backend}
         )
 
-    def new_body(self, request: web.Request) -> bytearray:
-        return bytearray()
-
     async def read_body(self, request: web.Request) -> bytearray:
-        body = self.new_body(request)
+        body = bytearray()
         async for chunk in request.content.iter_chunked(65536):
             if len(body) + len(chunk) > self.config.body_bytes:
                 raise OverflowError("body_limit")
@@ -93,7 +88,7 @@ class Routes:
         return PredictionResponse(rid, prediction, deadline, span, self.metrics)
 
     async def infer(self, request: web.Request) -> web.Response:
-        start = request.get(RECEIVE_STARTED, monotonic())
+        start = monotonic()
         span = {"start": start}
         rid = request.headers.get("X-Request-Id")
         self.metrics.received += 1

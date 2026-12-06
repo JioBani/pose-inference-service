@@ -1,5 +1,4 @@
 import os
-from dataclasses import dataclass
 
 from config import MAX_PIXELS
 
@@ -60,9 +59,3 @@ def decode(body: bytes | bytearray) -> np.ndarray | Oversize | None:
         return image
     except cv2.error:
         return None
-
-
-@dataclass
-class Prepared:
-    image: np.ndarray
-    sample: dict
