@@ -23,7 +23,7 @@ Parameters:
   LogProfile: {Type: String, Default: verbose, AllowedValues: [verbose, normal]}
   DetFastpath: {Type: String, Default: "1", AllowedValues: ["0", "1"]}
   PoseDecodeFast: {Type: String, Default: "1", AllowedValues: ["0", "1"]}
-  PipelinePrefetch: {Type: String, Default: "1", AllowedValues: ["0", "1"]}
+  PipelinePrefetch: {Type: String, Default: "0", AllowedValues: ["0", "1"]}
   MaxTasks: {Type: Number, Default: 8, AllowedValues: [4, 6, 8]}
   RequestsPerMinutePerTarget: {Type: Number, Default: 90, MinValue: 1}
 
