@@ -143,6 +143,8 @@ class Batcher:
                 if job.span is not None:
                     job.span["queue"] = wait
             start = monotonic()
+            if self.metrics.overload is not None:
+                self.engine.batch_precision = self.metrics.overload.select(start)
             self.active = True
             replies = list(jobs)
             loop = asyncio.get_running_loop()
@@ -178,6 +180,11 @@ class Batcher:
                 for timer in timers:
                     timer.cancel()
             # On timeout the executor may still own and mutate this sample.
+            split = sample.pop("_oom_split", False)
+            eligible = sample.pop("_guard_eligible", 0)
+            redetected = sample.pop("_guard_rerun", 0)
+            if eligible:
+                self.metrics.guard_observe(monotonic(), eligible, redetected)
             for key, ms in sample.items():
                 self.metrics.stage_observe(key, ms)
             for job in jobs.values():
@@ -198,6 +205,14 @@ class Batcher:
         else:
             if any(isinstance(row, dict) for row in predictions):
                 end = monotonic()
+                if self.metrics.overload is not None:
+                    self.metrics.overload.completed(
+                        end,
+                        getattr(self.engine, "last_service_s", end - start),
+                        size=len(jobs),
+                        clean=not (split or redetected)
+                        and all(isinstance(row, dict) for row in predictions),
+                    )
                 self.durations.append((end, end - start))
                 self.metrics.slots.add(end, "cycle_us", (end - start) * 1e6)
                 self.metrics.slots.add(end, "cycle_images", len(jobs))

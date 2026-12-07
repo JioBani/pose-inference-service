@@ -101,6 +101,11 @@ class Lifecycle:
                         health=200,
                         startup_ms=round((monotonic() - start) * 1000, 2),
                         stages_ms=getattr(self.engine, "startup_ms", {}),
+                        **(
+                            {"cuda_graphs": self.engine.graph_report}
+                            if hasattr(self.engine, "graph_report")
+                            else {}
+                        ),
                     )
                 )
             else:

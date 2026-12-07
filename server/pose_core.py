@@ -8,8 +8,8 @@ from time import monotonic
 
 import numpy as np
 from admission import Busy, RetryBudget
-from config import ModelOptions, flag
-from detector import fast_detector, person_box, selected_detail
+from config import ModelOptions, OverloadOptions, flag
+from detector import fast_detector, person_box, person_score_gap, selected_detail
 from pose_decode import (
     DeviceError,
     ModelError,
@@ -49,6 +49,8 @@ def service_predict(predict, images, cuda, budget: RetryBudget | None = None, in
     if rows is not None:
         return rows
 
+    if (sample := stages.get()) is not None:
+        sample["_oom_split"] = True
     indices = range(len(images)) if indices is None else indices
     results = [None] * len(images)
     estimate = max(budget.estimate if budget else 0, monotonic() - started)
@@ -108,8 +110,9 @@ def use_channels_last(model, reference):
     model.data_preprocessor.register_forward_hook(format_input)
 
 
-def configure_cuda(torch) -> None:
+def configure_cuda(torch) -> int | None:
     limit = os.getenv("GPU_MEM_LIMIT_MB")
+    budget = None
     if limit is not None:
         limit_bytes = int(limit) * 1024**2
         if limit_bytes <= 0:
@@ -122,13 +125,14 @@ def configure_cuda(torch) -> None:
     options = ModelOptions.from_env()
     torch.backends.cudnn.allow_tf32 = options.cudnn_allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = options.matmul_allow_tf32
+    return budget
 
 
 class PoseCore:
     def __init__(self):
         import torch
 
-        configure_cuda(torch)
+        self.allocator_budget = configure_cuda(torch)
         self.cuda = torch.cuda
         import mmdet
         import rtmpose3d  # noqa: F401 (registers project-specific components)
@@ -168,12 +172,21 @@ class PoseCore:
         self.reference_active = False
         self.layout = options.layout
         self.pose_amp = options.pose_precision == "fp16"
-        if options.det_precision == "fp16":
+        self.det_amp = options.det_precision == "fp16"
+        self.overload_options = OverloadOptions.from_env()
+        self.precision_mode = "fp32"
+        switch_det = flag("OVERLOAD_SWITCH") and self.overload_options.det_precision == "fp16"
+        self.guard_delta = self.overload_options.det_guard_delta if switch_det else None
+        if self.guard_delta is not None:
+            self.nms_predict = self.detector.bbox_head.predict_by_feat
+        if self.det_amp or switch_det:
             import torch
 
             extract = self.detector.extract_feat
 
             def extract_half(inputs):
+                if not self.det_amp:
+                    return extract(inputs)
                 with torch.autocast("cuda", dtype=torch.float16):
                     features = extract(inputs)
                 return tuple(level.float() for level in features)
@@ -188,6 +201,66 @@ class PoseCore:
             use_channels_last(self.detector, lambda: self.reference_active)
         if options.layout in {"pose", "both"}:
             use_channels_last(self.pose, lambda: self.reference_active)
+
+    def set_precision(self, mode):
+        """Called by the single device worker before the first attempt of a batch."""
+        import torch
+
+        if self.precision_mode == mode:
+            return
+        overload = mode == "overload"
+        opts = self.overload_options
+        self.det_amp = overload and opts.det_precision == "fp16"
+        self.pose_amp = overload and opts.pose_precision == "fp16"
+        tf32 = overload and opts.tf32
+        torch.backends.cudnn.allow_tf32 = tf32
+        torch.backends.cuda.matmul.allow_tf32 = tf32
+        self.precision_mode = mode
+
+    def detect(self, inputs):
+        if self.reference_active or not self.det_amp or self.guard_delta is None:
+            return self.detector.test_step(inputs)
+        import torch
+
+        # The top-one shortcut cannot expose the runner-up. Use original NMS
+        # for the approximate observation, exactly as in the calibration replay.
+        head = self.detector.bbox_head
+        normal_head = head.predict_by_feat
+        try:
+            head.predict_by_feat = self.nms_predict
+            rows = self.detector.test_step(inputs)
+        finally:
+            head.predict_by_feat = normal_head
+        selected = [
+            i
+            for i, row in enumerate(rows)
+            if (gap := person_score_gap(row.pred_instances)) is not None and gap < self.guard_delta
+        ]
+        if (sample := stages.get()) is not None:
+            # Count guarded detector work, including a second attempt after OOM.
+            sample["_guard_eligible"] = sample.get("_guard_eligible", 0) + len(rows)
+            sample["_guard_rerun"] = sample.get("_guard_rerun", 0) + len(selected)
+        if not selected:
+            return rows
+        # MMEngine pseudo_collate preserves a list of inputs and data_samples.
+        retry_inputs = (
+            inputs
+            if len(selected) == len(rows)
+            else {k: [values[i] for i in selected] for k, values in inputs.items()}
+        )
+        cudnn, matmul = torch.backends.cudnn, torch.backends.cuda.matmul
+        old_cudnn, old_matmul = cudnn.allow_tf32, matmul.allow_tf32
+        try:
+            self.det_amp = False
+            cudnn.allow_tf32 = False
+            matmul.allow_tf32 = False
+            replacements = self.detector.test_step(retry_inputs)
+            for i, replacement in zip(selected, replacements, strict=True):
+                rows[i] = replacement
+            return rows
+        finally:
+            self.det_amp = True
+            cudnn.allow_tf32, matmul.allow_tf32 = old_cudnn, old_matmul
 
     def reference(self, image):
         from contextlib import ExitStack
@@ -253,7 +326,7 @@ class PoseCore:
                         ]
                     )
             with active_stage("det_test_step_including_data_preprocessor"):
-                detections = self.detector.test_step(inputs)
+                detections = self.detect(inputs)
             with active_stage("select_boxes"):
                 if getattr(self, "shadow_boxes", False):
                     choices = [

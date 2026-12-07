@@ -118,6 +118,8 @@ class Routes:
     async def handle_infer(self, request: web.Request, start: float) -> web.Response:
         span = {"start": start}
         rid = request.headers.get("X-Request-Id")
+        if self.metrics.overload is not None:
+            self.metrics.overload.count("arrivals", start)
         self.metrics.aggregate.arrival(start)
         self.metrics.slots.add(start, "arrivals")
         if not rid:

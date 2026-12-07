@@ -64,6 +64,7 @@ class Admission:
         self.pending: OrderedDict[asyncio.Future, Job] = OrderedDict()
         self.changed = asyncio.Event()
         self.observe_depth = None
+        self.observe_eviction = None
 
     def depth_changed(self):
         if self.observe_depth is not None:
@@ -89,6 +90,8 @@ class Admission:
             if not self.newest:
                 raise Busy("queue_full")
             self.reject(next(iter(self.pending)), "evicted")
+            if self.observe_eviction is not None:
+                self.observe_eviction("evicted", monotonic())
         loop = asyncio.get_running_loop()
         arrival = loop.time()
         reply = loop.create_future()

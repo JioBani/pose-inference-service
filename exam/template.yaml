@@ -178,11 +178,18 @@ Resources:
           Environment:
             - {Name: GROUP_ID, Value: "G1"}
             - {Name: FLEET_REPORTER_GROUPS, Value: "G3,G4"}
+            - {Name: OVERLOAD_SWITCH, Value: "1"}
+            - {Name: OVERLOAD_DET_PRECISION, Value: "fp16"}
+            - {Name: OVERLOAD_POSE_PRECISION, Value: "fp16"}
+            - {Name: OVERLOAD_TF32, Value: "1"}
+            - {Name: OVERLOAD_FP32_RATIO, Value: "2.8"}
+            - {Name: OVERLOAD_RATE_GATE, Value: "1"}
+            - {Name: OVERLOAD_CAPACITY_RPS, Value: "8.0"}
             - {Name: DET_PRECISION, Value: "fp32"}
             - {Name: POSE_PRECISION, Value: "fp32"}
             - {Name: CUDNN_ALLOW_TF32, Value: "0"}
             - {Name: MATMUL_ALLOW_TF32, Value: "0"}
-            - {Name: SHADOW_RATE, Value: "1.0"}
+            - {Name: SHADOW_RATE, Value: "0"}
             - {Name: SHADOW_MAX_PER_MIN, Value: "30"}
             - {Name: SHADOW_MAX_PER_MIN_BUSY, Value: "0"}
             - {Name: SHADOW_ONLY_WHEN_IDLE, Value: "1"}
@@ -244,11 +251,18 @@ Resources:
             - {Name: GROUP_ID, Value: "G2"}
             - {Name: FLEET_REPORTER_GROUPS, Value: "G3,G4"}
             - {Name: PIPELINE_OVERLAP, Value: "0"}
+            - {Name: OVERLOAD_SWITCH, Value: "1"}
+            - {Name: OVERLOAD_DET_PRECISION, Value: "fp16"}
+            - {Name: OVERLOAD_POSE_PRECISION, Value: "fp16"}
+            - {Name: OVERLOAD_TF32, Value: "1"}
+            - {Name: OVERLOAD_FP32_RATIO, Value: "2.8"}
+            - {Name: OVERLOAD_RATE_GATE, Value: "1"}
+            - {Name: OVERLOAD_CAPACITY_RPS, Value: "8.0"}
             - {Name: DET_PRECISION, Value: "fp32"}
             - {Name: POSE_PRECISION, Value: "fp32"}
             - {Name: CUDNN_ALLOW_TF32, Value: "0"}
             - {Name: MATMUL_ALLOW_TF32, Value: "0"}
-            - {Name: SHADOW_RATE, Value: "1.0"}
+            - {Name: SHADOW_RATE, Value: "0"}
             - {Name: SHADOW_MAX_PER_MIN, Value: "30"}
             - {Name: SHADOW_MAX_PER_MIN_BUSY, Value: "0"}
             - {Name: SHADOW_ONLY_WHEN_IDLE, Value: "1"}
@@ -262,10 +276,10 @@ Resources:
             - {Name: MAX_IMAGE_PIXELS, Value: "108000000"}
             - {Name: MAX_BODY_BYTES, Value: "67108864"}
             - {Name: MAX_RECEIVING, Value: "16"}
-            - {Name: BATCH_SIZE, Value: "1"}
+            - {Name: BATCH_SIZE, Value: "4"}
             - {Name: BATCH_WAIT_MS, Value: "0"}
             - {Name: QUEUE_POLICY, Value: "lifo"}
-            - {Name: QUEUE_LIMIT, Value: "2"}
+            - {Name: QUEUE_LIMIT, Value: "4"}
             - {Name: LOG_PROFILE, Value: "verbose"}
             - {Name: DET_FASTPATH, Value: "1"}
             - {Name: POSE_DECODE_FAST, Value: "1"}
@@ -310,11 +324,18 @@ Resources:
             - {Name: GROUP_ID, Value: "G3"}
             - {Name: FLEET_REPORTER_GROUPS, Value: "G3,G4"}
             - {Name: PIPELINE_OVERLAP, Value: "0"}
-            - {Name: DET_PRECISION, Value: "fp16"}
+            - {Name: OVERLOAD_SWITCH, Value: "1"}
+            - {Name: OVERLOAD_DET_PRECISION, Value: "fp16"}
+            - {Name: OVERLOAD_POSE_PRECISION, Value: "fp16"}
+            - {Name: OVERLOAD_TF32, Value: "1"}
+            - {Name: OVERLOAD_FP32_RATIO, Value: "2.8"}
+            - {Name: OVERLOAD_RATE_GATE, Value: "1"}
+            - {Name: OVERLOAD_CAPACITY_RPS, Value: "8.0"}
+            - {Name: DET_PRECISION, Value: "fp32"}
             - {Name: POSE_PRECISION, Value: "fp32"}
             - {Name: CUDNN_ALLOW_TF32, Value: "0"}
             - {Name: MATMUL_ALLOW_TF32, Value: "0"}
-            - {Name: SHADOW_RATE, Value: "1.0"}
+            - {Name: SHADOW_RATE, Value: "0"}
             - {Name: SHADOW_MAX_PER_MIN, Value: "30"}
             - {Name: SHADOW_MAX_PER_MIN_BUSY, Value: "0"}
             - {Name: SHADOW_ONLY_WHEN_IDLE, Value: "1"}
@@ -328,10 +349,10 @@ Resources:
             - {Name: MAX_IMAGE_PIXELS, Value: "108000000"}
             - {Name: MAX_BODY_BYTES, Value: "67108864"}
             - {Name: MAX_RECEIVING, Value: "16"}
-            - {Name: BATCH_SIZE, Value: "1"}
+            - {Name: BATCH_SIZE, Value: "4"}
             - {Name: BATCH_WAIT_MS, Value: "0"}
             - {Name: QUEUE_POLICY, Value: "lifo"}
-            - {Name: QUEUE_LIMIT, Value: "2"}
+            - {Name: QUEUE_LIMIT, Value: "4"}
             - {Name: LOG_PROFILE, Value: "verbose"}
             - {Name: DET_FASTPATH, Value: "1"}
             - {Name: POSE_DECODE_FAST, Value: "1"}
@@ -378,11 +399,18 @@ Resources:
             - {Name: CHANNELS_LAST, Value: "off"}
             - {Name: FLEET_REPORTER_GROUPS, Value: "G3,G4"}
             - {Name: PIPELINE_OVERLAP, Value: "0"}
-            - {Name: DET_PRECISION, Value: "fp16"}
-            - {Name: POSE_PRECISION, Value: "fp16"}
-            - {Name: CUDNN_ALLOW_TF32, Value: "1"}
-            - {Name: MATMUL_ALLOW_TF32, Value: "1"}
-            - {Name: SHADOW_RATE, Value: "1.0"}
+            - {Name: OVERLOAD_SWITCH, Value: "1"}
+            - {Name: OVERLOAD_DET_PRECISION, Value: "fp16"}
+            - {Name: OVERLOAD_POSE_PRECISION, Value: "fp16"}
+            - {Name: OVERLOAD_TF32, Value: "1"}
+            - {Name: OVERLOAD_FP32_RATIO, Value: "2.8"}
+            - {Name: OVERLOAD_RATE_GATE, Value: "1"}
+            - {Name: OVERLOAD_CAPACITY_RPS, Value: "8.0"}
+            - {Name: DET_PRECISION, Value: "fp32"}
+            - {Name: POSE_PRECISION, Value: "fp32"}
+            - {Name: CUDNN_ALLOW_TF32, Value: "0"}
+            - {Name: MATMUL_ALLOW_TF32, Value: "0"}
+            - {Name: SHADOW_RATE, Value: "0"}
             - {Name: SHADOW_MAX_PER_MIN, Value: "30"}
             - {Name: SHADOW_MAX_PER_MIN_BUSY, Value: "0"}
             - {Name: SHADOW_ONLY_WHEN_IDLE, Value: "1"}
@@ -396,10 +424,10 @@ Resources:
             - {Name: MAX_IMAGE_PIXELS, Value: "108000000"}
             - {Name: MAX_BODY_BYTES, Value: "67108864"}
             - {Name: MAX_RECEIVING, Value: "16"}
-            - {Name: BATCH_SIZE, Value: "8"}
+            - {Name: BATCH_SIZE, Value: "4"}
             - {Name: BATCH_WAIT_MS, Value: "0"}
             - {Name: QUEUE_POLICY, Value: "lifo"}
-            - {Name: QUEUE_LIMIT, Value: "8"}
+            - {Name: QUEUE_LIMIT, Value: "4"}
             - {Name: LOG_PROFILE, Value: "verbose"}
             - {Name: DET_FASTPATH, Value: "1"}
             - {Name: POSE_DECODE_FAST, Value: "1"}

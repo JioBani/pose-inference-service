@@ -1,6 +1,7 @@
 import os
 import re
 from dataclasses import dataclass
+from math import isfinite
 
 MAX_PIXELS = 108_000_000
 
@@ -47,6 +48,51 @@ def group_id() -> str:
 
 
 @dataclass(frozen=True)
+class OverloadOptions:
+    det_precision: str = "fp32"
+    pose_precision: str = "fp16"
+    tf32: bool = False
+    rate_gate: bool = False
+    det_guard_delta: float | None = None
+    fp32_ratio: float | None = None
+    entry_qfull_ms: float | None = None
+
+    def projection_ratio(self, batch_size):
+        if self.fp32_ratio is not None:
+            return self.fp32_ratio
+        if batch_size == 8 and self.pose_precision == "fp16":
+            return 1.75 if self.det_precision == "fp16" else 1.09
+        return 1.15
+
+    @classmethod
+    def from_env(cls):
+        entry_ms = os.getenv("OVERLOAD_ENTRY_QFULL_MS")
+        if entry_ms is not None:
+            entry_ms = float(entry_ms)
+            if not 0 < entry_ms <= 1000:
+                raise ValueError("OVERLOAD_ENTRY_QFULL_MS must be in (0, 1000]")
+        ratio = os.getenv("OVERLOAD_FP32_RATIO")
+        if ratio is not None:
+            ratio = float(ratio)
+            if not isfinite(ratio) or ratio <= 0:
+                raise ValueError("OVERLOAD_FP32_RATIO must be finite and positive")
+        delta = os.getenv("OVERLOAD_DET_GUARD_DELTA")
+        if delta is not None:
+            delta = float(delta)
+            if not 0 <= delta <= 1:
+                raise ValueError("OVERLOAD_DET_GUARD_DELTA must be in [0, 1]")
+        return cls(
+            choice("OVERLOAD_DET_PRECISION", "fp32", ("fp32", "fp16")),
+            choice("OVERLOAD_POSE_PRECISION", "fp16", ("fp32", "fp16")),
+            choice("OVERLOAD_TF32", "0", ("0", "1")) == "1",
+            choice("OVERLOAD_RATE_GATE", "0", ("0", "1")) == "1",
+            delta,
+            ratio,
+            entry_ms,
+        )
+
+
+@dataclass(frozen=True)
 class Config:
     backend: str
     precision: str
@@ -65,6 +111,10 @@ class Config:
     model_timeout: float
     startup_timeout: float
     error_limit: int
+    overload_options: OverloadOptions = OverloadOptions()
+    overload_switch: bool = False
+    overload_capacity_rps: float = 0.0
+    overload_trial_start: float | None = None
     pipeline_overlap: bool = False
     aggregate_interval: int = 30
     shadow_box_iou: float = 0.98
@@ -74,6 +124,7 @@ class Config:
     shadow_max_per_min: int = 150
     shadow_max_per_min_busy: int = 25
     shadow_only_when_idle: bool = True
+    cuda_graphs: bool = False
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -96,6 +147,15 @@ class Config:
             receive_timeout=integer("RECEIVE_TIMEOUT_MS", 10000) / 1000,
             model_timeout=integer("MODEL_TIMEOUT_MS", 10000) / 1000,
             startup_timeout=integer("STARTUP_TIMEOUT_MS", 110000) / 1000,
+            cuda_graphs=choice("CUDA_GRAPHS", "0", ("0", "1")) == "1",
+            overload_switch=flag("OVERLOAD_SWITCH"),
+            overload_options=OverloadOptions.from_env(),
+            overload_capacity_rps=float(os.getenv("OVERLOAD_CAPACITY_RPS", "0")),
+            overload_trial_start=(
+                float(os.environ["OVERLOAD_TRIAL_START_MONOTONIC_S"])
+                if "OVERLOAD_TRIAL_START_MONOTONIC_S" in os.environ
+                else None
+            ),
             pipeline_overlap=flag("PIPELINE_OVERLAP"),
             aggregate_interval=integer("AGGREGATE_INTERVAL_S", 30, 30),
             shadow_box_iou=float(os.getenv("SHADOW_BOX_IOU", "0.98")),
@@ -108,6 +168,17 @@ class Config:
             error_limit=integer("MODEL_ERROR_LIMIT", 3),
         )
 
+        if not isfinite(config.overload_capacity_rps) or config.overload_capacity_rps < 0:
+            raise ValueError("OVERLOAD_CAPACITY_RPS must be finite and nonnegative")
+        if config.overload_trial_start is not None and not isfinite(config.overload_trial_start):
+            raise ValueError("OVERLOAD_TRIAL_START_MONOTONIC_S must be finite")
+        if config.overload_switch and (
+            config.batch,
+            config.capacity,
+            config.policy,
+            config.window,
+        ) not in ((1, 2, "lifo", 0), (4, 4, "lifo", 0), (8, 8, "lifo", 0)):
+            raise ValueError("OVERLOAD_SWITCH requires B1/Q2, B4/Q4 or B8/Q8 with LIFO/W0")
         if not 0 <= config.shadow_box_iou <= 1 or not 0 <= config.shadow_box_px <= 108000000:
             raise ValueError("shadow box thresholds")
         if max(config.shadow_max_per_min, config.shadow_max_per_min_busy) > 600:
@@ -136,7 +207,7 @@ class ModelOptions:
         layout = os.getenv("CHANNELS_LAST", "off").lower()
         if layout not in ("off", "det", "pose", "both"):
             raise ValueError("CHANNELS_LAST")
-        return cls(
+        options = cls(
             layout,
             flag("DET_FASTPATH", True),
             flag("POSE_DECODE_FAST", True),
@@ -145,3 +216,8 @@ class ModelOptions:
             flag("CUDNN_ALLOW_TF32"),
             flag("MATMUL_ALLOW_TF32"),
         )
+        if flag("OVERLOAD_SWITCH"):
+            # Warm-up and the first batch must use the baseline even if a static
+            # round-two precision setting is inherited from the deployment.
+            return cls(layout, options.det_fastpath, options.fast_decode)
+        return options

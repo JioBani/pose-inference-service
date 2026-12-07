@@ -6,7 +6,7 @@ def person_box(prediction, image):
 
 
 def selected_box(instances, shape):
-    return selected_detail(instances,shape)[0]
+    return selected_detail(instances, shape)[0]
 
 
 def selected_detail(instances, shape):
@@ -17,6 +17,16 @@ def selected_detail(instances, shape):
         return np.asarray(people.bboxes[best], dtype=np.float32), float(people.scores[best])
     height, width = shape
     return np.array([0, 0, width, height], dtype=np.float32), None
+
+
+def person_score_gap(instances):
+    """Top two eligible persons from the original class-wise NMS output."""
+    people = instances.cpu().numpy()
+    scores = people.scores[(people.labels == 0) & (people.scores >= 0.3)]
+    if len(scores) < 2:
+        return None
+    second, first = np.partition(scores, len(scores) - 2)[-2:]
+    return float(first) - float(second)
 
 
 def fast_detector(head):

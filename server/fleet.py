@@ -11,7 +11,14 @@ from queue import Empty, Full, Queue
 from uuid import uuid4
 
 from aggregate import BOUNDS, Histogram
-from slot_history import PHASE_ENDS, STATUS_CLASSES, latency_stats, phase_bins, phase_index
+from slot_history import (
+    PHASE_ENDS,
+    STATUS_CLASSES,
+    guard_summary,
+    latency_stats,
+    phase_bins,
+    phase_index,
+)
 from telemetry import identity
 
 GROUPS = ("G1", "G2", "G3", "G4")
@@ -183,7 +190,7 @@ def compact(fields, essential=False):
                 k: v
                 for k, v in data["columns"].items()
                 if k in ("arrivals", "s200", "s4xx", "s503", "sother", "cycle_us", "cycle_images")
-                or k.startswith(("r.", "shadow.", "gpu_us.b", "nvml."))
+                or k.startswith(("r.", "shadow.", "guard.", "gpu_us.b", "nvml."))
                 or (k.startswith("b") and k[1:].isdigit())
             }
             data = {**data, "columns": columns}
@@ -201,6 +208,12 @@ def compact(fields, essential=False):
                 http200_slot_bins_packed=data.get("http200_slot_bins_packed"),
                 latency200=data.get("latency200"),
                 prefetch=data.get("prefetch", {}),
+                **({"guard": data["guard"]} if "guard" in data else {}),
+                **(
+                    {"overload_by_task": data["overload_by_task"]}
+                    if "overload_by_task" in data
+                    else {}
+                ),
                 phase_status=data.get("phase_status"),
                 stages=data.get("stages", {}),
                 stage_classes=data.get("stage_classes", {}),
@@ -224,6 +237,47 @@ def compact(fields, essential=False):
     return fields
 
 
+def precision_evidence(data):
+    """Compact payload for one task or one merged group. Times use monotonic milliseconds."""
+    policies = data.get("overload_by_task", {})
+    if "overload" in data:
+        policy = data["overload"]
+        policies = {data.get("task", "self"): policy}
+    if not policies and "guard" not in data:
+        return {}
+    tasks = {}
+    for task, policy in policies.items():
+        # Switches alternate between the two modes. Store one absolute time,
+        # then elapsed milliseconds for each transition retained by the worker.
+        events = policy.get("transitions")
+        if events is None:
+            events = [(e["monotonic_s"], e["mode"]) for e in policy["precision_switch"]]
+        times = [round(t * 1000) for t, _ in events]
+        tasks[task] = dict(
+            mode=policy["mode"],
+            transition_count=policy["transition_count"],
+            changed_ms=round(policy["changed_monotonic_s"] * 1000),
+            first_mode=events[0][1] if events else None,
+            switch_ms=times[:1] + [b - a for a, b in zip(times, times[1:])],
+            dwell_ms={k: round(v * 1000) for k, v in policy["dwell_s"].items()},
+        )
+    result = {"tasks": tasks}
+    if "guard" in data:
+        guard = data["guard"]
+        result["guard"] = {k: guard[k] for k in ("eligible", "rerun", "f")}
+        if guard["slots"]:
+            result["guard"]["slots"] = pack_slots(
+                dict(
+                    unix=[row[0] for row in guard["slots"]],
+                    columns={
+                        name: [row[i] for row in guard["slots"]]
+                        for i, name in ((1, "eligible"), (2, "rerun"))
+                    },
+                )
+            )
+    return result
+
+
 def merge(items, now, origin=None, previous=None):
     latest = {}
     for row in items:
@@ -244,6 +298,8 @@ def merge(items, now, origin=None, previous=None):
     ok_slots = defaultdict(lambda: defaultdict(Counter))
     missing_latency = set()
     prefetch = defaultdict(Counter)
+    switches = defaultdict(dict)
+    guards = defaultdict(Counter)
     histograms = defaultdict(dict)
     stage_us = defaultdict(Counter)
     classified = defaultdict(lambda: defaultdict(dict))
@@ -273,6 +329,25 @@ def merge(items, now, origin=None, previous=None):
             machines[task] = dict(group=group, machine=data.get("machine"), cpu_pct_p50_p95=cpu)
         counts[group] += 1
         prefetch[group].update(data.get("prefetch", {}))
+        if "guard" in data:
+            for name in ("eligible", "rerun"):
+                guards[group][name] += data["guard"][name]
+        if "overload" in data:
+            policy = data["overload"]
+            switches[group][task] = {
+                k: policy[k]
+                for k in (
+                    "mode",
+                    "changed_monotonic_s",
+                    "dwell_s",
+                    "transition_count",
+                    "transitions_omitted",
+                )
+            }
+            switches[group][task]["transitions"] = [
+                [e["monotonic_s"], e["mode"]] for e in policy["precision_switch"]
+            ]
+
         rows = groups[group]  # Keep registered tasks that have received no requests.
         if "http200_bins" in data:
             ok_totals[group].update({int(i): n for i, n in data["http200_bins"].items()})
@@ -336,7 +411,19 @@ def merge(items, now, origin=None, previous=None):
             key + "_share": totals[group].get("shadow." + key, 0) / compared if compared else None
             for key in ("above_2d", "above_3d", "above_either")
         }
+        columns = {
+            k: [rows[t][k] for t in utc] for k in sorted({k for row in rows.values() for k in row})
+        }
         result[group] = dict(
+            **(
+                {
+                    "guard": guard_summary(
+                        guards[group]["eligible"], guards[group]["rerun"], utc, columns
+                    )
+                }
+                if group in guards
+                else {}
+            ),
             http200_slot_bins_packed=slot_bins(utc, ok_slots[group])
             if group not in missing_latency
             else None,
@@ -344,6 +431,7 @@ def merge(items, now, origin=None, previous=None):
             _ok_slots=dict(ok_slots[group]) if group not in missing_latency else None,
             stage_classes=stage_stats(classified[group]),
             prefetch=dict(prefetch[group]),
+            **({"overload_by_task": switches[group]} if switches[group] else {}),
             latency200=dict(
                 **latency_stats(ok_totals[group]),
                 phases=[latency_stats(b) for b in phase_bins(ok_slots[group], origin)],
@@ -357,10 +445,7 @@ def merge(items, now, origin=None, previous=None):
                 for k, h in histograms[group].items()
                 if (q := h.percentiles())[0] is not None
             },
-            columns={
-                k: [rows[t][k] for t in utc]
-                for k in sorted({k for row in rows.values() for k in row})
-            },
+            columns=columns,
             box_diff_share=diff / n_box if n_box else None,
             box_compared=n_box,
             shadow_accuracy={"compared": compared, **accuracy},

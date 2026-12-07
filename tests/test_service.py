@@ -129,6 +129,24 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
     async def send(self, client, body, rid="sample"):
         return await client.post("/infer", data=body, headers={"X-Request-Id": rid})
 
+    async def test_overload_counts_infer_and_success_on_real_http_routing(self):
+        client = await self.client(
+            OVERLOAD_SWITCH="1",
+            OVERLOAD_CAPACITY_RPS="12",
+            BATCH_SIZE="1",
+            QUEUE_LIMIT="2",
+            BATCH_WAIT_MS="0",
+        )
+        body = jpeg()
+        self.assertEqual((await self.send(client, body)).status, 200)
+        self.assertEqual((await client.post("/infer", data=body)).status, 400)
+        self.assertEqual((await client.get("/health")).status, 200)
+        metrics = client.app[app.METRICS]
+        policy = metrics.overload
+        self.assertEqual(sum(x["arrivals"] for x in policy.history) + policy.current["arrivals"], 2)
+        self.assertEqual(sum(x["ok"] for x in policy.history) + policy.current["ok"], 1)
+        self.assertEqual(metrics.summary(0)["overload"]["mode"], "fp32")
+
     async def test_slow_upload_starts_queue_deadline_after_read(self):
         client = await self.client(QUEUE_TIMEOUT_MS="500")
 

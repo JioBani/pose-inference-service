@@ -85,6 +85,8 @@ class RealBackend(ImageBackend):
         super().__init__(threads)
         self.worker = ThreadPoolExecutor(1)
         self.core = None
+        self.batch_precision = None
+        self.last_service_s = 0.0
         self.error_limit = error_limit
         self.timeout = timeout
         self.consecutive_errors = 0
@@ -92,6 +94,7 @@ class RealBackend(ImageBackend):
         self.prefetch = None
         self.prefetch_counts = Counter(hit=0, miss=0)
         self.reference_work = None
+        self.graph_config = None
 
     def offer_prefetch(self, body, reply):
         if self.prefetch is not None:
@@ -142,6 +145,15 @@ class RealBackend(ImageBackend):
         if len(warmup) != 1 or not isinstance(warmup[0], dict):
             raise ModelError("warmup returned an invalid prediction")
         self.startup_ms = dict(load=(loaded - start) * 1000, warmup=(monotonic() - loaded) * 1000)
+        if self.graph_config is not None:
+            from cuda_graphs import prepare_graphs
+
+            try:
+                self.graph_report = prepare_graphs(
+                    core, self.graph_config, start + self.graph_config.startup_timeout
+                )
+            except Exception as exc:
+                self.graph_report = {"fallback": type(exc).__name__[:32]}
         return core
 
     async def prepare(self) -> None:
@@ -154,7 +166,10 @@ class RealBackend(ImageBackend):
             await self.await_reference_release(self.timeout + REFERENCE_RECOVERY_S)
             self.reference_work = None
         try:
-            return await asyncio.wait_for(self._predict(bodies), self.timeout)
+            started = monotonic()
+            result = await asyncio.wait_for(self._predict(bodies), self.timeout)
+            self.last_service_s = monotonic() - started
+            return result
         except asyncio.TimeoutError as exc:
             raise FatalInferenceError("inference timeout") from exc
 
@@ -192,7 +207,11 @@ class RealBackend(ImageBackend):
         token = prepared_detector.set(prepared)
         submitted = monotonic()
 
+        precision = self.batch_precision
+
         def timed_predict(*args):
+            if precision is not None:
+                self.core.set_precision(precision)
             context = stages.get()
             if context is not None:
                 context["worker_wait"] = (monotonic() - submitted) * 1000

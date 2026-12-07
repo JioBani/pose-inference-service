@@ -14,6 +14,7 @@ from engine import Engine, FakeBackend, RealBackend
 from http_routes import Routes
 from lifecycle import Lifecycle
 from metrics import Metrics
+from overload_switch import OverloadSwitch
 
 METRICS = web.AppKey("metrics", Metrics)
 LIFECYCLE = web.AppKey("lifecycle", Lifecycle)
@@ -43,6 +44,8 @@ def application(stream=None, capture_native: bool = False) -> web.Application:
     settings = startup_settings(config)
     if config.backend == "real":
         engine = RealBackend(config.threads, config.error_limit, config.model_timeout)
+        if config.cuda_graphs:
+            engine.graph_config = config
     else:
         settings.update(
             STARTUP_MS=integer("STARTUP_MS", 0, 0), FAKE_BATCH_MS=integer("FAKE_BATCH_MS", 10, 0)
@@ -74,6 +77,17 @@ def service(
     batcher.overlap = (
         config.pipeline_overlap and config.batch == 1 and isinstance(engine, RealBackend)
     )
+    if config.overload_switch:
+        origin = config.overload_trial_start
+        metrics.overload = OverloadSwitch(
+            config.overload_capacity_rps,
+            metrics.aggregate.start if origin is None else origin,
+            trial=origin is not None,
+            options=config.overload_options,
+            batch_size=config.batch,
+            queue_limit=config.capacity,
+        )
+        queue.observe_eviction = metrics.overload.count
     if batcher.overlap:
         metrics.prefetch_counts = engine.prefetch_counts
     if config.shadow_rate:

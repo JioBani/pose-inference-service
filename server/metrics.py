@@ -21,6 +21,7 @@ from fleet import (
     compact,
     incident_evidence,
     pack_slots,
+    precision_evidence,
     resource_slots,
     slot_bins,
     stage_stats,
@@ -31,6 +32,7 @@ from slot_history import (
     PHASE_ENDS,
     STATUS_CLASSES,
     SlotHistory,
+    guard_summary,
     latency_stats,
     phase_bins,
     phase_index,
@@ -212,6 +214,8 @@ class Metrics:
         self.stream = stream if stream is not None else sys.stdout
         self.resources = Resources(backend == "real", self.identity.get("instance_type"))
         self.prefetch_counts = None
+        self.overload = None
+        self.guard_eligible = self.guard_rerun = 0
         self.output = OutputWriter(self.stream)
         self.sampler = BackgroundIO()
         self.cuda_reader = BackgroundIO()
@@ -294,6 +298,13 @@ class Metrics:
             fields["native"] = {"counts": native["counts"]}
         row = {**self.identity, "event": event, **fields}
         line = encode(row)
+        if event == "ready" and "cuda_graphs" in fields and len(line) + 1 > LIFECYCLE_BYTES:
+            # Keep every mode/stage/batch result even with long task metadata.
+            packed = zlib.compress(encode(fields["cuda_graphs"]).encode("ascii"))
+            row["cuda_graphs"] = {"zlib64": base64.b64encode(packed).decode("ascii")}
+            line = encode(row)
+            if len(line) + 1 > LIFECYCLE_BYTES:
+                line = encode({k: row[k] for k in ("event", "group_id", "health", "cuda_graphs")})
         if event == "aggregate":
             if len(line) + 1 <= AGGREGATE_BYTES:
                 return line
@@ -476,6 +487,19 @@ class Metrics:
         def wire(lines):
             return sum(len(s) + 1 + 64 + DROP_NOTICE_BYTES for s in lines)
 
+        if "fleet" in fields:
+            sources = fields["fleet"]["groups"]
+        else:
+            sources = {fields.get("group_id", self.identity["group_id"]): fields}
+        precision = {
+            g: evidence for g, src in sources.items() if (evidence := precision_evidence(src))
+        }
+
+        def render(event, candidate):
+            if precision:
+                candidate = {**candidate, "precision_v1": precision}
+            return self.lines(event, candidate)
+
         original = fields
         if "fleet" in fields:
             fleet = fields["fleet"]
@@ -495,9 +519,9 @@ class Metrics:
                 fields["slot30"]["unix"], original["http200_slot_bins"]
             )
         fields["evidence"] = True
-        lines = self.lines("aggregate", fields.copy())
+        lines = render("aggregate", fields.copy())
         if wire(lines) > cap:
-            lines = self.lines("aggregate", compact(fields))
+            lines = render("aggregate", compact(fields))
         if wire(lines) > cap and "http200_phase_bins" in fields:
             # Keep mandatory evidence ahead of the optional slot detail and samples.
             keys = (
@@ -546,17 +570,17 @@ class Metrics:
                 core["http200_phase_bins"] = [
                     coarsen(b, stride) for b in fields["http200_phase_bins"]
                 ]
-                lines = self.lines("aggregate", core.copy())
+                lines = render("aggregate", core.copy())
                 if wire(lines) <= cap:
                     rich = {**core, "slot30_packed": pack_slots(original["slot30"])}
-                    detailed = self.lines("aggregate", rich.copy())
+                    detailed = render("aggregate", rich.copy())
                     if wire(detailed) <= cap:
                         lines = detailed
                         for n_cases in (20, 8, 2):
                             cases = shadow.get("box_cases", [])[-n_cases:]
                             if not cases:
                                 break
-                            trial = self.lines(
+                            trial = render(
                                 "aggregate",
                                 {**rich, "shadow": {**core["shadow"], "box_cases": cases}},
                             )
@@ -595,7 +619,7 @@ class Metrics:
             if "shadow" in original:
                 fields["shadow"] = {k: v for k, v in original["shadow"].items() if k != "box_cases"}
             fields["supplemental_omitted"] = True
-            lines = self.lines("aggregate", compact(fields, essential=True))
+            lines = render("aggregate", compact(fields, essential=True))
         if wire(lines) > cap and "fleet" in fields:
             snapshot = fields["fleet"]
             for count in (8, 2, 0):
@@ -607,7 +631,7 @@ class Metrics:
                     **fields,
                     "fleet": {**snapshot, "groups": groups, "box_case_limit": count},
                 }
-                lines = self.lines("aggregate", compact(fields, essential=True))
+                lines = render("aggregate", compact(fields, essential=True))
                 if wire(lines) <= cap:
                     break
         if wire(lines) > cap:
@@ -672,7 +696,7 @@ class Metrics:
                 )
             fields["evidence"] = True
             fields["history_omitted"] = True
-            lines = self.lines("aggregate", fields.copy())
+            lines = render("aggregate", fields.copy())
         if wire(lines) > cap:
             snapshot = fields.get("fleet")
             if snapshot is None and "slot30_packed" in fields:
@@ -716,7 +740,7 @@ class Metrics:
                     lean["shadow"]["matched"] = (
                         lean["shadow"]["compared"] - lean["shadow"]["above_either"]
                     )
-                lines = self.lines("aggregate", lean)
+                lines = render("aggregate", lean)
                 if wire(lines) <= cap:
                     return lines, wire(lines)
                 # A terminal record is the only evidence if the store is down.
@@ -728,7 +752,7 @@ class Metrics:
                         )
                     for k in ("http200_bins", "http200_phase_bins"):
                         lean.pop(k, None)  # Derivable from the retained slot histograms.
-                    lines = self.lines("aggregate", lean.copy())
+                    lines = render("aggregate", lean.copy())
                     if wire(lines) <= cap:
                         return lines, wire(lines)
                 for incident in (True, False):
@@ -740,7 +764,7 @@ class Metrics:
                     ]
                     lean["slot30_packed"] = resource_slots(original["slot30"], True, incident)
                     lean["omitted"] = ["slot_latency"] + ([] if incident else ["slot_traffic"])
-                    lines = self.lines("aggregate", lean.copy())
+                    lines = render("aggregate", lean.copy())
                     if wire(lines) <= cap:
                         return lines, wire(lines)
                 # In a dense multi-batch history, one task's integer columns can
@@ -798,7 +822,7 @@ class Metrics:
                         coarsen(b, 16) for b in original.get("http200_phase_bins", ())
                     ]
                     tiny["http200_bin_stride"] = 16
-                    lines = self.lines("aggregate", tiny.copy())
+                    lines = render("aggregate", tiny.copy())
                     if wire(lines) <= cap:
                         return lines, wire(lines)
                 # Empty slot grids and finer merge bins are optional once the
@@ -813,7 +837,7 @@ class Metrics:
                         ],
                         http200_bin_stride=stride,
                     )
-                    lines = self.lines("aggregate", tiny.copy())
+                    lines = render("aggregate", tiny.copy())
                     if wire(lines) <= cap:
                         return lines, wire(lines)
             if snapshot and all(
@@ -825,7 +849,7 @@ class Metrics:
                     group["stage_table_v1"] = stage_table(group)
                     group.pop("stages")
                     group.pop("stage_classes", None)
-                lines = self.lines("aggregate", fields.copy())
+                lines = render("aggregate", fields.copy())
                 if wire(lines) <= cap:
                     return lines, wire(lines)
                 # Coarsen success histograms before discarding any incident
@@ -845,7 +869,7 @@ class Metrics:
                                 data["unix"], data["_ok_slots"], stride
                             )
                     attempt = {**fields, "fleet": {**snapshot, "groups": base_groups}}
-                    trial = self.lines("aggregate", attempt)
+                    trial = render("aggregate", attempt)
                     if wire(trial) <= cap:
                         return trial, wire(trial)
                 # Keep incident traffic, latency and the stage tables ahead of
@@ -868,7 +892,7 @@ class Metrics:
                     for g, v in trimmed.items():
                         data = original["fleet"]["groups"][g]
                         v["slots"] = resource_slots(data, supplemental=rich)
-                    trial = self.lines(
+                    trial = render(
                         "aggregate", {**fields, "fleet": {**snapshot, "groups": trimmed}}
                     )
                     if wire(trial) <= cap:
@@ -884,7 +908,7 @@ class Metrics:
                             snapshot["target_observations"],
                             include_rejections=include_rejections,
                         )
-                    trial = self.lines(
+                    trial = render(
                         "aggregate", {**fields, "fleet": {**snapshot, "groups": trimmed}}
                     )
                     if wire(trial) <= cap and all(
@@ -916,7 +940,7 @@ class Metrics:
                             + ([] if reasons else ["slot_reasons"]),
                         },
                     }
-                    trial = self.lines("aggregate", attempt)
+                    trial = render("aggregate", attempt)
                     if wire(trial) <= cap:
                         return trial, wire(trial)
                 # Preserve four complete core series even at a reduced allowance.
@@ -961,7 +985,7 @@ class Metrics:
                                     coarsen(b, 32)
                                     for b in phase_bins(data["_ok_slots"], snapshot["origin_unix"])
                                 ]
-                    trial = self.lines("aggregate", lean.copy())
+                    trial = render("aggregate", lean.copy())
                     if wire(trial) <= cap:
                         for include_rejections in (True, False):
                             for g, v in minimal.items():
@@ -973,7 +997,7 @@ class Metrics:
                                     snapshot["target_observations"],
                                     include_rejections=include_rejections,
                                 )
-                            candidate = self.lines("aggregate", lean.copy())
+                            candidate = render("aggregate", lean.copy())
                             if wire(candidate) <= cap:
                                 trial = candidate
                                 break
@@ -981,7 +1005,7 @@ class Metrics:
                                 v.pop("incident")
                         for g in minimal:
                             minimal[g]["stage_table_v1"] = full_groups[g]["stage_table_v1"]
-                            candidate = self.lines("aggregate", lean.copy())
+                            candidate = render("aggregate", lean.copy())
                             if wire(candidate) > cap:
                                 del minimal[g]["stage_table_v1"]
                             else:
@@ -1035,7 +1059,7 @@ class Metrics:
                                 for b in phase_bins(src["_ok_slots"], snapshot["origin_unix"])
                             ]
                             dense[g]["http200_bin_stride"] = 32
-                    trial = self.lines(
+                    trial = render(
                         "aggregate",
                         {
                             **fields,
@@ -1064,7 +1088,7 @@ class Metrics:
                             "groups": candidate,
                             "omitted_groups": sorted(set(names) - candidate.keys()),
                         }
-                        trial = self.lines("aggregate", {**fields, "fleet": chunk})
+                        trial = render("aggregate", {**fields, "fleet": chunk})
                         if wire(trial) <= cap:
                             chosen, best = candidate, trial
                     if best:
@@ -1081,7 +1105,7 @@ class Metrics:
                         "target_observations",
                     )
                 }
-                lines = self.lines(
+                lines = render(
                     "aggregate",
                     dict(
                         fleet=tracking,
@@ -1224,6 +1248,16 @@ class Metrics:
                     event="aggregate",
                     group_id=group,
                     received=own["received"],
+                    **(
+                        {
+                            "mode": own["overload"]["mode"],
+                            "switch_at": own["overload"]["changed_monotonic_s"],
+                            "switches": own["overload"]["transition_count"],
+                            "dwell_s": own["overload"]["dwell_s"],
+                        }
+                        if self.overload is not None
+                        else {}
+                    ),
                     ok=self.statuses["200"],
                     ok_ms=[own["latency200"][k] for k in ("p50_ms", "p95_ms", "p99_ms")],
                     store=self.fleet.status,
@@ -1233,6 +1267,8 @@ class Metrics:
                 await self.write_line("aggregate", line, None)
 
     def queue_changed(self, depth, now):
+        if self.overload is not None:
+            self.overload.depth_changed(depth, now)
         self.advance_class(now)
         self.class_busy |= depth >= self.queue_limit
         self.aggregate.queue_changed(depth, now)
@@ -1283,6 +1319,12 @@ class Metrics:
             key if key in self.error_counts or len(self.error_counts) < 12 else "other"
         ] += 1
 
+    def guard_observe(self, now, eligible, rerun):
+        self.guard_eligible += eligible
+        self.guard_rerun += rerun
+        self.slots.add(now, "guard.eligible", eligible)
+        self.slots.add(now, "guard.rerun", rerun)
+
     def finished(self, rid, status, span):
         now = time.monotonic()
         if status == 503 and span.get("reason") == "deadline.admission":
@@ -1307,6 +1349,16 @@ class Metrics:
                     if name in slots["columns"]:
                         phase_status[phase][j] += slots["columns"][name][index]
         return dict(
+            **({"overload": self.overload.snapshot(now)} if self.overload is not None else {}),
+            **(
+                {
+                    "guard": guard_summary(
+                        self.guard_eligible, self.guard_rerun, slots["unix"], slots["columns"]
+                    )
+                }
+                if self.overload is not None or self.guard_eligible
+                else {}
+            ),
             phase_origin_unix=origin,
             phase_origin_estimated=self.fleet.origin is None,
             phase_status=phase_status,

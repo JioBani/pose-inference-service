@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, patch
 from aggregate import BOUNDS
 from fleet import merge, stage_stats, stage_table
 from metrics import FLEET_PERIODIC_BYTES, Metrics
+from overload_switch import OverloadSwitch
 
 
 def reassemble(lines):
@@ -216,6 +217,12 @@ class ResourceEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(classes["non_saturated"]["pose"]["total_us"], 2000)
 
     async def test_74_slots_and_360_second_budget_on_publish_path(self):
+        await self.replay_window(switch=False)
+
+    async def test_switch_and_guard_in_74_slot_recovery_and_byte_budget(self):
+        await self.replay_window(switch=True)
+
+    async def replay_window(self, switch):
         rng = random.Random(1729)
         group_batches = (4, 1, 1, 8)
         replicas, items = [], []
@@ -233,12 +240,21 @@ class ResourceEvidenceTests(unittest.IsolatedAsyncioTestCase):
                 m.fleet.task = f"{i:032x}"
                 m.queue_limit = batch
                 replicas.append(m)
+                if switch:
+                    q = max(2, batch)
+                    m.overload = OverloadSwitch(12, 0, batch_size=batch, queue_limit=q)
+                    m.overload.depth_changed(q, 0)
+                    self.assertEqual(m.overload.select(5), "overload")
+                    m.overload.depth_changed(0, 5)
+                    self.assertEqual(m.overload.select(20), "fp32")
                 for k in range(74):
                     now[0] = k * 30 + 5
                     rate = (6, 63, 625, 6250, 22500, 8)[sum(k >= x for x in (14, 32, 42, 52, 62))]
                     n = max(1, round(rng.gauss(rate, rate**0.5)))
                     ok = min(n, rng.randint(300, 480) if batch != 8 else rng.randint(450, 750))
                     m.slots.add(now[0], "arrivals", n)
+                    if switch and group == "G4" and 42 <= k < 62:
+                        m.guard_observe(now[0], ok, k % 7)
                     m.statuses.update({"200": ok, "503": n - ok})
                     m.slots.add(now[0], "s200", ok)
                     m.slots.add(now[0], "s503", n - ok)
@@ -289,6 +305,19 @@ class ResourceEvidenceTests(unittest.IsolatedAsyncioTestCase):
                 decoded = reassemble(lines)
                 self.assertLessEqual(byte_count, cap)
                 groups = decoded["fleet"]["groups"]
+                if switch:
+                    self.assertEqual(set(decoded["precision_v1"]), set(groups))
+                    for name, evidence in decoded["precision_v1"].items():
+                        for task in evidence["tasks"].values():
+                            self.assertEqual(task["mode"], "fp32")
+                            self.assertEqual(task["switch_ms"], [5000, 15000])
+                            self.assertEqual(task["transition_count"], 2)
+                        guard = merged["groups"][name]["guard"]
+                        self.assertEqual(evidence["guard"]["f"], guard["f"])
+                        if guard["slots"]:
+                            series = unpack(evidence["guard"]["slots"])
+                            self.assertEqual(series["rerun"], [row[2] for row in guard["slots"]])
+                            self.assertEqual(series["eligible"], [row[1] for row in guard["slots"]])
                 print(
                     "fleet evidence at cap",
                     cap,
@@ -510,6 +539,10 @@ class ResourceEvidenceTests(unittest.IsolatedAsyncioTestCase):
                         self.assertNotIn(final["task"], finals)
                         finals.add(final["task"])
                         expected = m.summary(0, final=True)
+                        if m.overload is not None:
+                            evidence = final["precision_v1"][m.identity["group_id"]]
+                            self.assertEqual(evidence["guard"]["f"], expected["guard"]["f"])
+                            self.assertEqual(evidence["tasks"][m.fleet.task]["transition_count"], 2)
                         self.assertEqual(final["latency200"], expected["latency200"])
                         if "stage_table_v1" in final:
                             expected["stage_classes"] = stage_stats(m.class_bins())
@@ -534,7 +567,7 @@ class ResourceEvidenceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(finals), 8)
             if mode != "ok":
                 self.assertEqual(own_periodic, set(range(8 + int(replace))))
-            self.assertLessEqual(size, 200000)
+            self.assertLessEqual(size, 150000)
             self.assertLess(len(reports) + 18, 1000)
         for m, rows in zip(replicas, saved_rows):
             m.slots.rows = rows

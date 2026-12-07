@@ -9,6 +9,20 @@ PHASE_ENDS = (120, 420, 960, 1260, 1560, 1860, 2220)
 STATUS_CLASSES = ("s200", "s4xx", "s503", "sother")
 
 
+def guard_summary(eligible, rerun, unix, columns):
+    """Each sparse UTC row is [slot, eligible images, FP32 reruns, rerun fraction]."""
+    per_slot = [
+        [utc, n, r, r / n]
+        for utc, n, r in zip(
+            unix, columns.get("guard.eligible", ()), columns.get("guard.rerun", ())
+        )
+        if n
+    ]
+    return dict(
+        eligible=eligible, rerun=rerun, f=rerun / eligible if eligible else None, slots=per_slot
+    )
+
+
 def phase_index(utc, origin):
     if origin is None:
         return None
