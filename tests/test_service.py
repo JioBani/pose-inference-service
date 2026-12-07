@@ -535,6 +535,7 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(await response.read(), b"")
         self.assertNotEqual(response.headers.get("Content-Type"), "application/json")
+        self.assertEqual(response.headers["X-Rejection-Detail"], "deadline.response_prepare")
         self.assertEqual(client.app[app.METRICS].timeouts["response_prepare"], 1)
 
     async def test_internal_batch_error_counted_once_without_retry(self):
@@ -592,7 +593,7 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
 
         cfg = SimpleNamespace(receiving=1, body_bytes=4096, request_deadline=10, receive_timeout=5)
         metrics = Metrics(stream=io.StringIO())
-        routes = Routes(cfg, SimpleNamespace(ready=True), metrics)
+        routes = Routes(cfg, SimpleNamespace(ready=True, accepting=True, http_inflight=0), metrics)
         reading = asyncio.Event()
 
         async def block(request):
@@ -602,13 +603,13 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         request = make_mocked_request("POST", "/infer", headers={"X-Request-Id": "cancel"})
         with patch.object(routes, "read_body", block):
             task = asyncio.create_task(routes.infer(request))
-            await reading.wait()
+            await asyncio.wait_for(reading.wait(), timeout=1)
             task.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await task
         self.assertEqual(routes.receivers.active, 0)
         self.assertEqual(metrics.summary(0)["cancelled"], 1)
-        self.assertEqual(metrics.summary(0)["cancelled"], 0)
+        self.assertEqual(metrics.summary(0)["cancelled"], 1)
 
     async def test_all_input_error_counters(self):
         client = await self.client(MAX_BODY_BYTES="1024")
@@ -631,25 +632,18 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
 
 class LoggingTests(unittest.IsolatedAsyncioTestCase):
     async def test_startup_failure_summary_and_shutdown_share_rolling_log_budget(self):
-        clock = Mock(return_value=99.9)
         timestamps = []
 
         class Sink(io.StringIO):
             def write(self, line):
                 if line.strip():
-                    timestamps.append(clock())
+                    timestamps.append(time.monotonic())
                 return super().write(line)
 
-        async def advance(seconds):
-            clock.return_value += seconds
-
         metrics = Metrics(stream=Sink())
-        with (
-            patch("metrics.time", monotonic=clock),
-            patch("metrics.asyncio.sleep", side_effect=advance),
-        ):
-            for name in ("starting", "ready", "fail_stop", "summary", "draining", "stopped"):
-                await metrics.event(name)
+        self.addCleanup(metrics.close)
+        for name in ("starting", "ready", "fail_stop", "summary", "draining", "stopped"):
+            await metrics.event(name)
         self.assertEqual(len(timestamps), 6)
         for start, third in zip(timestamps, timestamps[2:]):
             self.assertGreaterEqual(third - start, 1)
@@ -673,12 +667,12 @@ class LoggingTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all("target" in line for line in lines))
         native = lines[-1]["native"]
         self.assertEqual(native["counts"], {"stderr.cuda": 2})
-        self.assertEqual(native["first"]["stderr.cuda"], "CUDA runtime warning 12")
-        self.assertEqual(len(native["recent"]), 2)
+        self.assertNotIn("first", native)
         for i in range(5):
-            metrics.finished(str(i), 200, {"start": time.monotonic() - i})
-        self.assertEqual([r["request_id"] for r in metrics.summary(0)["slowest"]], ["4", "3", "2"])
-        self.assertNotIn("slowest", Metrics("normal").summary(0))
+            metrics.finished("private-id", 200, {"start": time.monotonic() - i})
+        summary = metrics.summary(0)
+        self.assertEqual(summary["http_status"], {"200": 5})
+        self.assertNotIn("private-id", json.dumps(summary))
 
 
 class StartupTests(unittest.TestCase):

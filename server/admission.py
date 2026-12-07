@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from time import monotonic
 
 
 class Busy(Exception):
@@ -62,10 +63,16 @@ class Admission:
         self.newest = policy == "lifo"
         self.pending: OrderedDict[asyncio.Future, Job] = OrderedDict()
         self.changed = asyncio.Event()
+        self.observe_depth = None
+
+    def depth_changed(self):
+        if self.observe_depth is not None:
+            self.observe_depth(len(self.pending), monotonic())
 
     def reject(self, future: asyncio.Future, reason: str) -> None:
         job = self.pending.pop(future, None)
         if job:
+            self.depth_changed()
             job.timer.cancel()
             if not future.done():
                 future.set_exception(Busy(reason))
@@ -89,6 +96,7 @@ class Admission:
             min(arrival + self.deadline, request_deadline), self.reject, reply, "deadline"
         )
         self.pending[reply] = Job(body, arrival, timer, span, request_deadline, probe, direct_batch)
+        self.depth_changed()
         self.changed.set()
         return reply
 
@@ -106,6 +114,7 @@ class Admission:
                 reply.set_exception(Busy("deadline"))
             else:
                 selected[reply] = job
+        self.depth_changed()
         return selected
 
     def close(self) -> None:

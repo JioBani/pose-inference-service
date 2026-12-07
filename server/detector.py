@@ -6,13 +6,17 @@ def person_box(prediction, image):
 
 
 def selected_box(instances, shape):
+    return selected_detail(instances,shape)[0]
+
+
+def selected_detail(instances, shape):
     people = instances.cpu().numpy()
     candidates = np.flatnonzero((people.labels == 0) & (people.scores >= 0.3))
     if candidates.size:
         best = candidates[people.scores[candidates].argmax()]
-        return np.asarray(people.bboxes[best], dtype=np.float32)
+        return np.asarray(people.bboxes[best], dtype=np.float32), float(people.scores[best])
     height, width = shape
-    return np.array([0, 0, width, height], dtype=np.float32)
+    return np.array([0, 0, width, height], dtype=np.float32), None
 
 
 def fast_detector(head):

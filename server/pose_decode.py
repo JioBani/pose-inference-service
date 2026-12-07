@@ -42,8 +42,8 @@ def fast_pose_decode(codec):
     return decode
 
 
-def coordinates(instance, field, dimensions):
-    points = np.asarray(getattr(instance, field))
+def coordinates(instance, field, dimensions, dtype=None):
+    points = np.asarray(getattr(instance, field), dtype=dtype)
     if points.shape == (1, 133, dimensions):
         points = points[0]
     if points.shape != (133, dimensions):
@@ -81,11 +81,11 @@ def error_location(exc: Exception) -> str:
     return f"{type(exc).__name__} at {frame.filename}:{frame.lineno} {frame.name}: {str(exc)[:160]}"
 
 
-def pose_row(pose):
+def pose_row(pose, dtype=None):
     try:
         return dict(
-            keypoints_2d=coordinates(pose.pred_instances, "transformed_keypoints", 2),
-            keypoints_3d=coordinates(pose.pred_instances, "keypoints", 3),
+            keypoints_2d=coordinates(pose.pred_instances, "transformed_keypoints", 2, dtype),
+            keypoints_3d=coordinates(pose.pred_instances, "keypoints", 3, dtype),
         )
     except InvalidPrediction as exc:
         return exc

@@ -4,7 +4,7 @@ from math import ceil, isfinite
 from time import monotonic
 
 from admission import Admission, Busy, RetryBudget, retry_budget
-from engine import Engine, FatalInferenceError
+from engine import Engine, FatalInferenceError, RealBackend
 from metrics import Metrics
 from pose_decode import DeviceError, ModelError
 from timing import stages
@@ -26,20 +26,32 @@ class Batcher:
         self.window = window
         self.metrics = metrics
         self.state = "starting"
+        self.drain_started = None
+        self.last_infer = 0.0
+        self.http_inflight = 0
         self.durations: deque[tuple[float, float]] = deque(maxlen=32)
         self.model_timeout = model_timeout
+        self.shadow = None
+        self.overlap = False
         self.active = False
         self.batch_number = 0
         self.predicted_rejections = 0
 
     @property
     def ready(self) -> bool:
+        return self.accepting and self.drain_started is None
+
+    @property
+    def accepting(self) -> bool:
         return self.state == "ready"
 
     async def next_batch(self) -> dict:
         while True:
             self.queue.changed.clear()
             if not self.queue.pending:
+                if self.shadow and self.shadow.pending and self.ready:
+                    await self.shadow.run(self.engine, self.model_timeout)
+                    continue
                 await self.queue.changed.wait()
                 continue
             oldest = next(iter(self.queue.pending.values()))
@@ -71,9 +83,11 @@ class Batcher:
         span: dict | None = None,
         request_deadline: float = float("inf"),
     ):
-        if not self.ready:
+        if not self.accepting:
             raise Busy("not_ready")
         now = monotonic()
+        if self.shadow and len(self.queue.pending) >= self.queue.capacity:
+            self.shadow.last_busy = now
         remaining = request_deadline - now
         if remaining <= 0:
             raise Busy("deadline", "admission")
@@ -90,6 +104,8 @@ class Batcher:
             direct_batch=self.batch_number if direct else None,
         )
         self.predicted_rejections = 0
+        if self.overlap and self.active:
+            self.engine.offer_prefetch(body, reply)
         try:
             return await reply
         finally:
@@ -102,7 +118,7 @@ class Batcher:
         try:
             while True:
                 jobs = await self.next_batch()
-                self.metrics.sizes.append(len(jobs))
+                self.metrics.aggregate.batches[min(len(jobs), 32)] += 1
                 await self.dispatch(jobs)
         finally:
             self.state = "stopped"
@@ -124,7 +140,6 @@ class Batcher:
             sample = {}
             for job in jobs.values():
                 wait = (monotonic() - job.arrival) * 1000
-                self.metrics.waits.append(wait)
                 if job.span is not None:
                     job.span["queue"] = wait
             start = monotonic()
@@ -148,13 +163,23 @@ class Batcher:
                 predictions = await self.engine.predict([job.body for job in jobs.values()])
             finally:
                 self.active = False
+                if not isinstance(self.engine, RealBackend):
+                    self.metrics.model_batch(len(jobs), start)
+                else:
+                    # On a watchdog timeout the worker may still own this sample.
+                    for n, stamp, events in (
+                        sample.pop("_gpu_runs", []) if "predictions" in locals() else ()
+                    ):
+                        if events is None:
+                            self.metrics.error("timing", "CUDAEventRecord")
+                        self.metrics.model_batch(n, stamp, events)
                 stages.reset(token)
                 retry_budget.reset(budget)
                 for timer in timers:
                     timer.cancel()
             # On timeout the executor may still own and mutate this sample.
             for key, ms in sample.items():
-                self.metrics.stages[key].append(ms)
+                self.metrics.stage_observe(key, ms)
             for job in jobs.values():
                 if job.span is not None:
                     job.span.update(sample)
@@ -174,6 +199,9 @@ class Batcher:
             if any(isinstance(row, dict) for row in predictions):
                 end = monotonic()
                 self.durations.append((end, end - start))
+                self.metrics.slots.add(end, "cycle_us", (end - start) * 1e6)
+                self.metrics.slots.add(end, "cycle_images", len(jobs))
+                self.metrics.stage_observe("cycle_per_image", (end - start) * 1000 / len(jobs))
             for reply, prediction in zip(jobs, predictions, strict=True):
                 if isinstance(prediction, (DeviceError, ModelError)):
                     kind = type(prediction).__name__

@@ -12,7 +12,7 @@ app.py
   +-- metrics -> request, batch, process and GPU summaries
 ```
 
-The HTTP handler reserves a receive slot while reading a JPEG. Once the body arrives, the queue starts its own deadline. One model worker takes up to the configured batch size, selects one person per image and returns both sets of keypoints to the originating request. Engine implementations expose preparation, batch prediction and shutdown. The handler echoes the request ID. In verbose mode the summary also includes up to 96 characters of each of the three slowest requests’ IDs.
+The HTTP handler reserves a receive slot while reading a JPEG. Once the body arrives, the queue starts its own deadline. One model worker takes up to the configured batch size, selects one person per image and returns both sets of keypoints to the originating request. Engine implementations expose preparation, batch prediction and shutdown. The handler echoes the request ID. Logs omit request IDs.
 
 ## Running and testing
 
@@ -52,14 +52,15 @@ A 200 response contains the same ID in `request_id`, 133 image-space `[x, y]` pa
 | `GPU_MEM_LIMIT_MB` | Unset | Optional PyTorch allocator cap in MiB, further limited to 70% of free GPU memory at model initialization when set |
 | `REQUEST_DEADLINE_MS`, `RECEIVE_TIMEOUT_MS` | 10,000 ms, 10,000 ms | Budget from HTTP handler entry and maximum body upload time. |
 | `STARTUP_TIMEOUT_MS` | 110,000 ms | Maximum time for model load and warm-up before a nonzero exit. The deployed service grants a 120-second health grace period. |
-| `LOG_PROFILE` | `verbose` | Structured summary every 10 seconds with the three slowest requests. `normal` emits a summary every 30 seconds. Stage times are batch wall times on the host. GPU statistics are sampled when NVML is available. |
+| `LOG_PROFILE` | `verbose` | Both accepted profiles emit cumulative telemetry. |
+| `AGGREGATE_INTERVAL_S` | `30` | Cumulative report cadence, 30 to 120 seconds. See [slot history](server/slot_history.py) and [fleet reporting](server/fleet.py). |
 | `DET_FASTPATH`, `POSE_DECODE_FAST` | 1, 1 (reference FP32) | Optional FP32 person selection and batched pose decoding. Validate coordinates before enabling either. |
 
 The lightweight CPU environment skips the detector model test if its dependencies are absent. Run the full suite in the production image with zero skips.
 
 Both budgets match the ten-second client limit so a slow upload can still succeed. Queue residence is separately limited to 500 ms after admission. An idle worker accepts requests with time remaining. While the worker is busy, admission compares the remaining budget with p95 of up to 32 successful batches from the last 60 seconds, capped at the model watchdog. When forming a batch, the worker checks queued requests again using the time left after waiting. A request admitted to an idle worker bypasses the estimate only in the first batch selected after admission. If a newer request overtakes it under LIFO, its next batch rechecks the remaining budget. The probe allowed after three consecutive predictive rejections also bypasses the estimate. Both still require a positive remaining budget. A dispatched batch runs under its own model watchdog. The request budget is at most ten seconds. At expiry the handler returns 503 with reason `deadline`. It checks the time again after serializing a successful prediction.
 
-The service accepts JPEGs up to 64 MiB and 108 megapixels. At default concurrency, 16 uploads, four queued bodies and four in-flight bodies can hold 1.5 GiB of encoded content. Decode runs on at most four images simultaneously. LIFO requires the queue limit to be at least the batch size.
+The service accepts JPEGs up to 64 MiB and 108 megapixels. At default concurrency, 16 uploads, four queued bodies and four in-flight bodies can hold 1.5 GiB of encoded content. A selected batch contains up to four images in G1, one in G2 and G3, and eight in G4. The decode thread pool limits how many images in that batch can be decoded concurrently. LIFO requires the queue limit to be at least the batch size.
 
 On CUDA OOM the worker clears the allocator cache and halves the failed group, down to individual images. Before each retry it checks each request's remaining time against the recent batch estimate and the elapsed inference attempts. Rows with insufficient time receive 503 with reason `deadline`. Successful subgroups return their predictions as soon as they finish. A single-image OOM returns 503 with reason `backend_error`. An internal model error affects only the subgroup that raised it.
 
@@ -69,12 +70,15 @@ The `X-Backend` header on `/health` and the `backend` field on periodic summarie
 
 ## Deployment settings
 
-The internal ALB uses `round_robin` across eight ECS tasks. At stack creation the Auto Scaling group requests eight g6.xlarge hosts (minimum, desired and maximum are all eight). The EC2 service requests eight tasks, each reserving one GPU. Check that all eight targets are healthy before starting load. ECS replaces a stopped task on an eligible host with a free GPU. Auto Scaling replaces a failed EC2 host and its replacement registers with ECS. During a rolling update ECS can stop one of eight healthy tasks first (minimum healthy percentage 87).
+The internal ALB distributes requests by round robin. Two core hosts and six extra hosts each run one GPU task. Each group has a desired count of two throughout the run. All use LIFO admission, zero batch wait, and sequential inference. The table shows the deployed settings.
 
-Template commit `2c6547ff` sets `BATCH_SIZE=4`, `QUEUE_LIMIT=4`, `QUEUE_POLICY=lifo` and `BATCH_WAIT_MS=0`.
+| Group | Detector / pose | TF32 allowed | Batch / queue |
+|---|---|---|---|
+| G1 | FP32 / FP32 | No | 4 / 4 |
+| G2 | FP32 / FP32 | No | 1 / 2 |
+| G3 | FP16 / FP32 | No | 1 / 2 |
+| G4 | FP16 / FP16 | Yes | 8 / 8 |
 
-The task sets `BACKEND=real` and `PRECISION=fp32`. Input limits are `MAX_IMAGE_PIXELS=108000000`, `MAX_BODY_BYTES=67108864` (64 MiB) and `MAX_RECEIVING=16`. The healthy-target alarm checks whether the minimum healthy target count falls below eight for two consecutive 60-second periods.
+Idle tasks can compare successful predictions with an FP32 reference, up to 30 starts per rolling minute. Recent overload suppresses shadow starts. Each task records cumulative telemetry. G3 and G4 report fleet summaries when shared snapshots are available.
 
-Before deployment, replace the pending entry in `exam/images.json` with the verified public image reference. Check the public manifest digest and the referenced config digest against the build record.
-
-The template sets `DET_FASTPATH=1` and `POSE_DECODE_FAST=1`. The worker decodes only requests selected for the batch. The template sets `LOG_PROFILE=verbose` for 10-second summaries. [Deployment template](exam/template.yaml) · [Image mapping](exam/images.json)
+The two pools keep their desired capacity at two and six hosts throughout the run, including idle periods. Three CloudWatch alarms monitor target health and load balancer errors. ECS replaces failed tasks and the Auto Scaling groups replace failed hosts. The image mapping pins the deployment image by manifest digest. See the [deployment template](exam/template.yaml) and [image mapping](exam/images.json).

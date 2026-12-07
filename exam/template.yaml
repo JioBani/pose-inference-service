@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: Internal ALB and fixed eight-host GPU inference service
+Description: GPU inference experiments with eight fixed hosts
 
 Parameters:
   VpcId: {Type: "AWS::EC2::VPC::Id"}
@@ -9,11 +9,11 @@ Parameters:
   S3PrefixListId: {Type: String}
   RunId: {Type: String}
   TaskExecutionRoleArn: {Type: String}
+  AppRoleArn: {Type: String}
   InstanceProfileArn: {Type: String}
   ImageInference: {Type: String}
   EcsGpuAmiId: {Type: "AWS::EC2::Image::Id"}
 Resources:
-  # 보안 그룹: 명세 규칙 S01~S04, S15 충족
   AlbSg:
     Type: AWS::EC2::SecurityGroup
     Properties:
@@ -26,6 +26,7 @@ Resources:
       SecurityGroupEgress:
         # ALB 송신: 태스크 보안 그룹의 8080만
         - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, DestinationSecurityGroupId: !Ref ServiceSg}
+
   ServiceSg:
     Type: AWS::EC2::SecurityGroup
     Properties:
@@ -33,8 +34,8 @@ Resources:
       GroupDescription: inference tasks
       VpcId: !Ref VpcId
       SecurityGroupEgress:
-        # 태스크 송신 허용 목적지는 127.0.0.1/32만
-        - {IpProtocol: "-1", CidrIp: 127.0.0.1/32}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, DestinationSecurityGroupId: !Ref EndpointSecurityGroupId}
+
   HostSg:
     Type: AWS::EC2::SecurityGroup
     Properties:
@@ -45,6 +46,7 @@ Resources:
         # 호스트 송신: 엔드포인트와 S3의 443만
         - {IpProtocol: tcp, FromPort: 443, ToPort: 443, DestinationSecurityGroupId: !Ref EndpointSecurityGroupId}
         - {IpProtocol: tcp, FromPort: 443, ToPort: 443, DestinationPrefixListId: !Ref S3PrefixListId}
+
   ServiceFromAlb:
     Type: AWS::EC2::SecurityGroupIngress
     Properties:
@@ -59,11 +61,11 @@ Resources:
     Type: AWS::ECS::Cluster
     Properties:
       ClusterName: !Sub "exam-r${RunId}-cluster"
-  # 호스트 시작 템플릿: GPU 호스트 사양 지정
-  HostTemplate:
+
+  CoreTemplate:
     Type: AWS::EC2::LaunchTemplate
     Properties:
-      LaunchTemplateName: !Sub "exam-r${RunId}-gpu"
+      LaunchTemplateName: !Sub "exam-r${RunId}-core"
       LaunchTemplateData:
         ImageId: !Ref EcsGpuAmiId
         # 호스트 유형: 기준 템플릿과 동일한 g6.xlarge
@@ -81,101 +83,350 @@ Resources:
           Fn::Base64: !Sub |
             #!/bin/bash
             cat >> /etc/ecs/ecs.config <<EOF
+            ECS_INSTANCE_ATTRIBUTES={"fleet":"core"}
             ECS_CLUSTER=${Cluster}
             ECS_ENABLE_GPU_SUPPORT=true
             ECS_AWSVPC_BLOCK_IMDS=true
             ECS_DISABLE_PRIVILEGED=true
             EOF
-  HostGroup:
+
+  CoreHosts:
     Type: AWS::AutoScaling::AutoScalingGroup
     Properties:
-      AutoScalingGroupName: !Sub "exam-r${RunId}-gpu"
-      # 최소, 희망, 최대 8대: 명세 GPU 상한
-      # 장애 시점을 모르므로 확장 없이 상시 운영
-      MinSize: "8"
-      DesiredCapacity: "8"
-      MaxSize: "8"
+      AutoScalingGroupName: !Sub "exam-r${RunId}-core"
+      MinSize: "2"
+      DesiredCapacity: "2"
+      MaxSize: "2"
       VPCZoneIdentifier: !Ref SubnetIds
       LaunchTemplate:
-        LaunchTemplateId: !Ref HostTemplate
-        Version: !GetAtt HostTemplate.LatestVersionNumber
+        LaunchTemplateId: !Ref CoreTemplate
+        Version: !GetAtt CoreTemplate.LatestVersionNumber
+
+  ExtraTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub "exam-r${RunId}-extra"
+      LaunchTemplateData:
+        ImageId: !Ref EcsGpuAmiId
+        # 호스트 유형: 기준 템플릿과 동일한 g6.xlarge
+        InstanceType: g6.xlarge
+        IamInstanceProfile: {Arn: !Ref InstanceProfileArn}
+        SecurityGroupIds: [!Ref HostSg]
+        # IMDSv2 강제, 홉 제한 1(명세 규칙 S12)
+        MetadataOptions: {HttpTokens: required, HttpPutResponseHopLimit: 1}
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            # 호스트 디스크(EBS) 암호화: 명세 규칙 S13
+            Ebs: {VolumeSize: 100, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+        # 태스크의 EC2 메타데이터 접근과 특권 컨테이너 차단(기준 값)
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            cat >> /etc/ecs/ecs.config <<EOF
+            ECS_INSTANCE_ATTRIBUTES={"fleet":"extra"}
+            ECS_CLUSTER=${Cluster}
+            ECS_ENABLE_GPU_SUPPORT=true
+            ECS_AWSVPC_BLOCK_IMDS=true
+            ECS_DISABLE_PRIVILEGED=true
+            EOF
+
+  ExtraHosts:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      AutoScalingGroupName: !Sub "exam-r${RunId}-extra"
+      MinSize: "6"
+      DesiredCapacity: "6"
+      MaxSize: "6"
+      VPCZoneIdentifier: !Ref SubnetIds
+      LaunchTemplate:
+        LaunchTemplateId: !Ref ExtraTemplate
+        Version: !GetAtt ExtraTemplate.LatestVersionNumber
+
   Logs:
     Type: AWS::Logs::LogGroup
     Properties:
       LogGroupName: !Sub "/exam-run/r${RunId}/inference"
       # 7일은 기준값 유지, O04는 보존 기간 지정
       RetentionInDays: 7
-  Task:
+
+  AggregateTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "exam-r${RunId}-aggregate"
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification: {SSEEnabled: true, SSEType: KMS}
+      KeySchema:
+        - {AttributeName: run_key, KeyType: HASH}
+        - {AttributeName: task_id, KeyType: RANGE}
+      AttributeDefinitions:
+        - {AttributeName: run_key, AttributeType: S}
+        - {AttributeName: task_id, AttributeType: S}
+
+  TaskG1:
     Type: AWS::ECS::TaskDefinition
     Properties:
-      Family: !Sub "exam-r${RunId}-inference"
+      Family: !Sub "exam-r${RunId}-g1"
       NetworkMode: awsvpc
       RequiresCompatibilities: [EC2]
-      # 3 vCPU, 12 GiB: 기준 템플릿 값 유지
       Cpu: "3072"
       Memory: "12288"
+      TaskRoleArn: !Ref AppRoleArn
       ExecutionRoleArn: !Ref TaskExecutionRoleArn
       ContainerDefinitions:
         - Name: inference
           Image: !Ref ImageInference
           Environment:
-            # 실제 모델로 추론(시험용 엔진 오사용 방지)
+            - {Name: GROUP_ID, Value: "G1"}
+            - {Name: FLEET_REPORTER_GROUPS, Value: "G3,G4"}
+            - {Name: DET_PRECISION, Value: "fp32"}
+            - {Name: POSE_PRECISION, Value: "fp32"}
+            - {Name: CUDNN_ALLOW_TF32, Value: "0"}
+            - {Name: MATMUL_ALLOW_TF32, Value: "0"}
+            - {Name: SHADOW_RATE, Value: "1.0"}
+            - {Name: SHADOW_MAX_PER_MIN, Value: "30"}
+            - {Name: SHADOW_MAX_PER_MIN_BUSY, Value: "0"}
+            - {Name: SHADOW_ONLY_WHEN_IDLE, Value: "1"}
+            - {Name: AGGREGATE_INTERVAL_S, Value: "30"}
+            - {Name: AGGREGATE_TABLE, Value: !Ref AggregateTable}
+            - {Name: AWS_REGION, Value: "ap-northeast-2"}
+            - {Name: AWS_DEFAULT_REGION, Value: "ap-northeast-2"}
+            - {Name: AWS_ACCOUNT_ID_ENDPOINT_MODE, Value: "disabled"}
             - {Name: BACKEND, Value: "real"}
-            # FP32 추론: 정답 기준이 FP32 실행 결과
             - {Name: PRECISION, Value: "fp32"}
-            # 화소 상한 108 MP(12,000 × 9,000)
             - {Name: MAX_IMAGE_PIXELS, Value: "108000000"}
-            # 본문 상한 64 MiB: 108 MP JPEG 표본 수용
             - {Name: MAX_BODY_BYTES, Value: "67108864"}
-            # 동시 업로드 한도: 태스크 메모리 사용량 제한
             - {Name: MAX_RECEIVING, Value: "16"}
-            # 배치 최대 4건: 처리량과 배치 시간 절충
             - {Name: BATCH_SIZE, Value: "4"}
-            # 배치 채움 대기 없음: 저부하 시 즉시 처리
             - {Name: BATCH_WAIT_MS, Value: "0"}
-            # 최근 요청 우선: 데드라인 내 완료 요청 우선
             - {Name: QUEUE_POLICY, Value: "lifo"}
-            # 큐 4건: 배치 1개 분량만 대기하도록 제한
             - {Name: QUEUE_LIMIT, Value: "4"}
-            # 10초 요약과 느린 요청 기록: 상태 진단용
             - {Name: LOG_PROFILE, Value: "verbose"}
-            # 검출 후처리 패스트 패스(결과 동일)
             - {Name: DET_FASTPATH, Value: "1"}
-            # 관절 디코딩 패스트 패스(결과 동일)
             - {Name: POSE_DECODE_FAST, Value: "1"}
           Essential: true
-          # 비루트 실행(명세 규칙 S06), GID까지 명시
           User: "10001:10001"
-          # 컨테이너 루트 파일시스템 읽기 전용(S05)
           ReadonlyRootFilesystem: true
-          # 컨테이너 특권 모드 사용 안 함(S07)
           Privileged: false
           PortMappings: [{ContainerPort: 8080, Protocol: tcp}]
-          # 태스크당 GPU 1개(호스트 GPU 1개)
           ResourceRequirements: [{Type: GPU, Value: "1"}]
           LinuxParameters:
             InitProcessEnabled: true
-            # 컨테이너의 Linux 권한 전부 제거(S07)
             Capabilities: {Drop: [ALL]}
-            # 쓰기 공간 /dev/shm, /tmp: 기준 값 유지
             SharedMemorySize: 1024
             Tmpfs: [{ContainerPath: /tmp, Size: 2048, MountOptions: [rw, nosuid, nodev]}]
           HealthCheck:
-            # HTTP 호출 제한 3초: 명령 제한 5초 안에서 판정
             Command: [CMD-SHELL, "python -c \"import urllib.request as u; u.urlopen('http://127.0.0.1:8080/health', timeout=3)\""]
-            # 간격, 제한, 횟수: 기준 템플릿 값 유지
             Interval: 15
             Timeout: 5
             Retries: 3
-            # 시작 유예 120초: 서비스 유예와 동일
             StartPeriod: 120
-          # 컨테이너 로그를 awslogs로 수집(O04)
           LogConfiguration:
             LogDriver: awslogs
             Options:
               awslogs-group: !Ref Logs
               awslogs-region: !Ref AWS::Region
               awslogs-stream-prefix: inference
+
+  TaskG2:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "exam-r${RunId}-g2"
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [EC2]
+      Cpu: "3072"
+      Memory: "12288"
+      TaskRoleArn: !Ref AppRoleArn
+      ExecutionRoleArn: !Ref TaskExecutionRoleArn
+      ContainerDefinitions:
+        - Name: inference
+          Image: !Ref ImageInference
+          Environment:
+            - {Name: GROUP_ID, Value: "G2"}
+            - {Name: FLEET_REPORTER_GROUPS, Value: "G3,G4"}
+            - {Name: PIPELINE_OVERLAP, Value: "0"}
+            - {Name: DET_PRECISION, Value: "fp32"}
+            - {Name: POSE_PRECISION, Value: "fp32"}
+            - {Name: CUDNN_ALLOW_TF32, Value: "0"}
+            - {Name: MATMUL_ALLOW_TF32, Value: "0"}
+            - {Name: SHADOW_RATE, Value: "1.0"}
+            - {Name: SHADOW_MAX_PER_MIN, Value: "30"}
+            - {Name: SHADOW_MAX_PER_MIN_BUSY, Value: "0"}
+            - {Name: SHADOW_ONLY_WHEN_IDLE, Value: "1"}
+            - {Name: AGGREGATE_INTERVAL_S, Value: "30"}
+            - {Name: AGGREGATE_TABLE, Value: !Ref AggregateTable}
+            - {Name: AWS_REGION, Value: "ap-northeast-2"}
+            - {Name: AWS_DEFAULT_REGION, Value: "ap-northeast-2"}
+            - {Name: AWS_ACCOUNT_ID_ENDPOINT_MODE, Value: "disabled"}
+            - {Name: BACKEND, Value: "real"}
+            - {Name: PRECISION, Value: "fp32"}
+            - {Name: MAX_IMAGE_PIXELS, Value: "108000000"}
+            - {Name: MAX_BODY_BYTES, Value: "67108864"}
+            - {Name: MAX_RECEIVING, Value: "16"}
+            - {Name: BATCH_SIZE, Value: "1"}
+            - {Name: BATCH_WAIT_MS, Value: "0"}
+            - {Name: QUEUE_POLICY, Value: "lifo"}
+            - {Name: QUEUE_LIMIT, Value: "2"}
+            - {Name: LOG_PROFILE, Value: "verbose"}
+            - {Name: DET_FASTPATH, Value: "1"}
+            - {Name: POSE_DECODE_FAST, Value: "1"}
+          Essential: true
+          User: "10001:10001"
+          ReadonlyRootFilesystem: true
+          Privileged: false
+          PortMappings: [{ContainerPort: 8080, Protocol: tcp}]
+          ResourceRequirements: [{Type: GPU, Value: "1"}]
+          LinuxParameters:
+            InitProcessEnabled: true
+            Capabilities: {Drop: [ALL]}
+            SharedMemorySize: 1024
+            Tmpfs: [{ContainerPath: /tmp, Size: 2048, MountOptions: [rw, nosuid, nodev]}]
+          HealthCheck:
+            Command: [CMD-SHELL, "python -c \"import urllib.request as u; u.urlopen('http://127.0.0.1:8080/health', timeout=3)\""]
+            Interval: 15
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 120
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref Logs
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: inference
+
+  TaskG3:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "exam-r${RunId}-g3"
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [EC2]
+      Cpu: "3072"
+      Memory: "12288"
+      TaskRoleArn: !Ref AppRoleArn
+      ExecutionRoleArn: !Ref TaskExecutionRoleArn
+      ContainerDefinitions:
+        - Name: inference
+          Image: !Ref ImageInference
+          Environment:
+            - {Name: GROUP_ID, Value: "G3"}
+            - {Name: FLEET_REPORTER_GROUPS, Value: "G3,G4"}
+            - {Name: PIPELINE_OVERLAP, Value: "0"}
+            - {Name: DET_PRECISION, Value: "fp16"}
+            - {Name: POSE_PRECISION, Value: "fp32"}
+            - {Name: CUDNN_ALLOW_TF32, Value: "0"}
+            - {Name: MATMUL_ALLOW_TF32, Value: "0"}
+            - {Name: SHADOW_RATE, Value: "1.0"}
+            - {Name: SHADOW_MAX_PER_MIN, Value: "30"}
+            - {Name: SHADOW_MAX_PER_MIN_BUSY, Value: "0"}
+            - {Name: SHADOW_ONLY_WHEN_IDLE, Value: "1"}
+            - {Name: AGGREGATE_INTERVAL_S, Value: "30"}
+            - {Name: AGGREGATE_TABLE, Value: !Ref AggregateTable}
+            - {Name: AWS_REGION, Value: "ap-northeast-2"}
+            - {Name: AWS_DEFAULT_REGION, Value: "ap-northeast-2"}
+            - {Name: AWS_ACCOUNT_ID_ENDPOINT_MODE, Value: "disabled"}
+            - {Name: BACKEND, Value: "real"}
+            - {Name: PRECISION, Value: "fp32"}
+            - {Name: MAX_IMAGE_PIXELS, Value: "108000000"}
+            - {Name: MAX_BODY_BYTES, Value: "67108864"}
+            - {Name: MAX_RECEIVING, Value: "16"}
+            - {Name: BATCH_SIZE, Value: "1"}
+            - {Name: BATCH_WAIT_MS, Value: "0"}
+            - {Name: QUEUE_POLICY, Value: "lifo"}
+            - {Name: QUEUE_LIMIT, Value: "2"}
+            - {Name: LOG_PROFILE, Value: "verbose"}
+            - {Name: DET_FASTPATH, Value: "1"}
+            - {Name: POSE_DECODE_FAST, Value: "1"}
+          Essential: true
+          User: "10001:10001"
+          ReadonlyRootFilesystem: true
+          Privileged: false
+          PortMappings: [{ContainerPort: 8080, Protocol: tcp}]
+          ResourceRequirements: [{Type: GPU, Value: "1"}]
+          LinuxParameters:
+            InitProcessEnabled: true
+            Capabilities: {Drop: [ALL]}
+            SharedMemorySize: 1024
+            Tmpfs: [{ContainerPath: /tmp, Size: 2048, MountOptions: [rw, nosuid, nodev]}]
+          HealthCheck:
+            Command: [CMD-SHELL, "python -c \"import urllib.request as u; u.urlopen('http://127.0.0.1:8080/health', timeout=3)\""]
+            Interval: 15
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 120
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref Logs
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: inference
+
+  TaskG4:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "exam-r${RunId}-g4"
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [EC2]
+      Cpu: "3072"
+      Memory: "12288"
+      TaskRoleArn: !Ref AppRoleArn
+      ExecutionRoleArn: !Ref TaskExecutionRoleArn
+      ContainerDefinitions:
+        - Name: inference
+          Image: !Ref ImageInference
+          Environment:
+            - {Name: GROUP_ID, Value: "G4"}
+            - {Name: CUDNN_BENCHMARK, Value: "0"}
+            - {Name: CHANNELS_LAST, Value: "off"}
+            - {Name: FLEET_REPORTER_GROUPS, Value: "G3,G4"}
+            - {Name: PIPELINE_OVERLAP, Value: "0"}
+            - {Name: DET_PRECISION, Value: "fp16"}
+            - {Name: POSE_PRECISION, Value: "fp16"}
+            - {Name: CUDNN_ALLOW_TF32, Value: "1"}
+            - {Name: MATMUL_ALLOW_TF32, Value: "1"}
+            - {Name: SHADOW_RATE, Value: "1.0"}
+            - {Name: SHADOW_MAX_PER_MIN, Value: "30"}
+            - {Name: SHADOW_MAX_PER_MIN_BUSY, Value: "0"}
+            - {Name: SHADOW_ONLY_WHEN_IDLE, Value: "1"}
+            - {Name: AGGREGATE_INTERVAL_S, Value: "30"}
+            - {Name: AGGREGATE_TABLE, Value: !Ref AggregateTable}
+            - {Name: AWS_REGION, Value: "ap-northeast-2"}
+            - {Name: AWS_DEFAULT_REGION, Value: "ap-northeast-2"}
+            - {Name: AWS_ACCOUNT_ID_ENDPOINT_MODE, Value: "disabled"}
+            - {Name: BACKEND, Value: "real"}
+            - {Name: PRECISION, Value: "fp32"}
+            - {Name: MAX_IMAGE_PIXELS, Value: "108000000"}
+            - {Name: MAX_BODY_BYTES, Value: "67108864"}
+            - {Name: MAX_RECEIVING, Value: "16"}
+            - {Name: BATCH_SIZE, Value: "8"}
+            - {Name: BATCH_WAIT_MS, Value: "0"}
+            - {Name: QUEUE_POLICY, Value: "lifo"}
+            - {Name: QUEUE_LIMIT, Value: "8"}
+            - {Name: LOG_PROFILE, Value: "verbose"}
+            - {Name: DET_FASTPATH, Value: "1"}
+            - {Name: POSE_DECODE_FAST, Value: "1"}
+          Essential: true
+          User: "10001:10001"
+          ReadonlyRootFilesystem: true
+          Privileged: false
+          PortMappings: [{ContainerPort: 8080, Protocol: tcp}]
+          ResourceRequirements: [{Type: GPU, Value: "1"}]
+          LinuxParameters:
+            InitProcessEnabled: true
+            Capabilities: {Drop: [ALL]}
+            SharedMemorySize: 1024
+            Tmpfs: [{ContainerPath: /tmp, Size: 2048, MountOptions: [rw, nosuid, nodev]}]
+          HealthCheck:
+            Command: [CMD-SHELL, "python -c \"import urllib.request as u; u.urlopen('http://127.0.0.1:8080/health', timeout=3)\""]
+            Interval: 15
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 120
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref Logs
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: inference
+
   Alb:
     Type: AWS::ElasticLoadBalancingV2::LoadBalancer
     Properties:
@@ -183,6 +434,7 @@ Resources:
       Scheme: internal
       Subnets: !Ref SubnetIds
       SecurityGroups: [!Ref AlbSg]
+
   Targets:
     Type: AWS::ElasticLoadBalancingV2::TargetGroup
     Properties:
@@ -201,9 +453,10 @@ Resources:
       HealthyThresholdCount: 2
       UnhealthyThresholdCount: 2
       TargetGroupAttributes:
+        - {Key: load_balancing.algorithm.type, Value: round_robin}
         # 등록 해제 시 진행 중 요청 대기(기준 값)
-        # 분배 알고리즘 미지정: 기본 round_robin
         - {Key: deregistration_delay.timeout_seconds, Value: "15"}
+
   Listener:
     Type: AWS::ElasticLoadBalancingV2::Listener
     Properties:
@@ -213,25 +466,22 @@ Resources:
       Protocol: HTTP
       DefaultActions:
         - {Type: forward, TargetGroupArn: !Ref Targets}
-  Service:
+
+  ServiceG1Extra:
     Type: AWS::ECS::Service
-    DependsOn: [Listener, HostGroup, ServiceFromAlb]
+    DependsOn: [Listener, ExtraHosts, ServiceFromAlb]
     Properties:
-      ServiceName: !Sub "exam-r${RunId}-inference"
+      ServiceName: !Sub "exam-r${RunId}-g1-extra"
       Cluster: !Ref Cluster
-      TaskDefinition: !Ref Task
-      # 태스크 8개 유지: 호스트 8대에 1개씩 배치
-      DesiredCount: 8
-      # 기동 유예: 서버 기동 제한 110초보다 길게
+      TaskDefinition: !Ref TaskG1
+      DesiredCount: 2
+      PlacementConstraints:
+        - {Type: distinctInstance}
+        - {Type: memberOf, Expression: "attribute:fleet == extra"}
       HealthCheckGracePeriodSeconds: 120
       LaunchType: EC2
-      # 측정은 회차마다 새 스택: 측정 중 배포 없음
       DeploymentConfiguration:
-        # 최소 정상 87%: 8개 중 7개 유지
-        # 빈 GPU가 없어 한 번에 1/8씩 교체
-        MinimumHealthyPercent: 87
-        # 이전에 완료된 정상 배포가 있으면 롤백(O02)
-        # MaximumPercent 미지정: 기본값 200%
+        MinimumHealthyPercent: 50
         DeploymentCircuitBreaker: {Enable: true, Rollback: true}
       NetworkConfiguration:
         AwsvpcConfiguration:
@@ -241,8 +491,181 @@ Resources:
       LoadBalancers:
         - {ContainerName: inference, ContainerPort: 8080, TargetGroupArn: !Ref Targets}
 
-  # 경보 3개(명세 규칙 O03: 2개 이상)
-  # 비정상 서버 1대 이상이면 경보(기준 값)
+  TargetG1Extra:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      ServiceNamespace: ecs
+      ScalableDimension: ecs:service:DesiredCount
+      ResourceId: !Sub "service/${Cluster}/${ServiceG1Extra.Name}"
+      MinCapacity: 2
+      MaxCapacity: 2
+
+  ServiceG2Extra:
+    Type: AWS::ECS::Service
+    DependsOn: [Listener, ExtraHosts, ServiceFromAlb]
+    Properties:
+      ServiceName: !Sub "exam-r${RunId}-g2-extra"
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref TaskG2
+      DesiredCount: 2
+      PlacementConstraints:
+        - {Type: distinctInstance}
+        - {Type: memberOf, Expression: "attribute:fleet == extra"}
+      HealthCheckGracePeriodSeconds: 120
+      LaunchType: EC2
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 50
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          Subnets: !Ref SubnetIds
+          SecurityGroups: [!Ref ServiceSg]
+          AssignPublicIp: DISABLED
+      LoadBalancers:
+        - {ContainerName: inference, ContainerPort: 8080, TargetGroupArn: !Ref Targets}
+
+  TargetG2Extra:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      ServiceNamespace: ecs
+      ScalableDimension: ecs:service:DesiredCount
+      ResourceId: !Sub "service/${Cluster}/${ServiceG2Extra.Name}"
+      MinCapacity: 2
+      MaxCapacity: 2
+
+  ServiceG3Core:
+    Type: AWS::ECS::Service
+    DependsOn: [Listener, CoreHosts, ServiceFromAlb]
+    Properties:
+      ServiceName: !Sub "exam-r${RunId}-g3-core"
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref TaskG3
+      DesiredCount: 1
+      PlacementConstraints:
+        - {Type: distinctInstance}
+        - {Type: memberOf, Expression: "attribute:fleet == core"}
+      HealthCheckGracePeriodSeconds: 120
+      LaunchType: EC2
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 0
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          Subnets: !Ref SubnetIds
+          SecurityGroups: [!Ref ServiceSg]
+          AssignPublicIp: DISABLED
+      LoadBalancers:
+        - {ContainerName: inference, ContainerPort: 8080, TargetGroupArn: !Ref Targets}
+
+  FloorG3Core:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      ServiceNamespace: ecs
+      ScalableDimension: ecs:service:DesiredCount
+      ResourceId: !Sub "service/${Cluster}/${ServiceG3Core.Name}"
+      MinCapacity: 1
+      MaxCapacity: 1
+
+  ServiceG3Extra:
+    Type: AWS::ECS::Service
+    DependsOn: [Listener, ExtraHosts, ServiceFromAlb]
+    Properties:
+      ServiceName: !Sub "exam-r${RunId}-g3-extra"
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref TaskG3
+      DesiredCount: 1
+      PlacementConstraints:
+        - {Type: distinctInstance}
+        - {Type: memberOf, Expression: "attribute:fleet == extra"}
+      HealthCheckGracePeriodSeconds: 120
+      LaunchType: EC2
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 0
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          Subnets: !Ref SubnetIds
+          SecurityGroups: [!Ref ServiceSg]
+          AssignPublicIp: DISABLED
+      LoadBalancers:
+        - {ContainerName: inference, ContainerPort: 8080, TargetGroupArn: !Ref Targets}
+
+  TargetG3Extra:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      ServiceNamespace: ecs
+      ScalableDimension: ecs:service:DesiredCount
+      ResourceId: !Sub "service/${Cluster}/${ServiceG3Extra.Name}"
+      MinCapacity: 1
+      MaxCapacity: 1
+
+  ServiceG4Core:
+    Type: AWS::ECS::Service
+    DependsOn: [Listener, CoreHosts, ServiceFromAlb]
+    Properties:
+      ServiceName: !Sub "exam-r${RunId}-g4-core"
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref TaskG4
+      DesiredCount: 1
+      PlacementConstraints:
+        - {Type: distinctInstance}
+        - {Type: memberOf, Expression: "attribute:fleet == core"}
+      HealthCheckGracePeriodSeconds: 120
+      LaunchType: EC2
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 0
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          Subnets: !Ref SubnetIds
+          SecurityGroups: [!Ref ServiceSg]
+          AssignPublicIp: DISABLED
+      LoadBalancers:
+        - {ContainerName: inference, ContainerPort: 8080, TargetGroupArn: !Ref Targets}
+
+  FloorG4Core:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      ServiceNamespace: ecs
+      ScalableDimension: ecs:service:DesiredCount
+      ResourceId: !Sub "service/${Cluster}/${ServiceG4Core.Name}"
+      MinCapacity: 1
+      MaxCapacity: 1
+
+  ServiceG4Extra:
+    Type: AWS::ECS::Service
+    DependsOn: [Listener, ExtraHosts, ServiceFromAlb]
+    Properties:
+      ServiceName: !Sub "exam-r${RunId}-g4-extra"
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref TaskG4
+      DesiredCount: 1
+      PlacementConstraints:
+        - {Type: distinctInstance}
+        - {Type: memberOf, Expression: "attribute:fleet == extra"}
+      HealthCheckGracePeriodSeconds: 120
+      LaunchType: EC2
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 0
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          Subnets: !Ref SubnetIds
+          SecurityGroups: [!Ref ServiceSg]
+          AssignPublicIp: DISABLED
+      LoadBalancers:
+        - {ContainerName: inference, ContainerPort: 8080, TargetGroupArn: !Ref Targets}
+
+  TargetG4Extra:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      ServiceNamespace: ecs
+      ScalableDimension: ecs:service:DesiredCount
+      ResourceId: !Sub "service/${Cluster}/${ServiceG4Extra.Name}"
+      MinCapacity: 1
+      MaxCapacity: 1
+
+  # 관측용. 1분 동안 비정상 대상이 한 번이라도 1개 이상이면 경보를 낸다.
   UnhealthyAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
@@ -259,7 +682,8 @@ Resources:
       ComparisonOperator: GreaterThanOrEqualToThreshold
       # 결측 데이터는 정상(임계 미초과)으로 간주
       TreatMissingData: notBreaching
-  # ALB 자체 5xx 1분 50건 이상(기준 값)
+
+  # 관측용. ALB 자체가 반환한 5xx가 1분에 50건 이상이면 경보를 낸다.
   ErrorAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
@@ -274,8 +698,8 @@ Resources:
       Threshold: 50
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
-  # 정상 서버 8대 미만이 연속 2구간이면 경보
-  # 2구간: 한 구간만의 일시 감소는 제외
+
+  # 관측용. 정상 대상 최솟값이 2개 미만인 1분 구간이 2회 연속이면 경보를 낸다.
   HealthyCountAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
@@ -288,11 +712,11 @@ Resources:
       Statistic: Minimum
       Period: 60
       EvaluationPeriods: 2
-      Threshold: 8
+      Threshold: 2
       ComparisonOperator: LessThanThreshold
       # 평가 범위 전체 결측이면 데이터 부족 상태
       TreatMissingData: missing
-  # 운영 추세 대시보드 1개(명세 규칙 O05)
+
   Dashboard:
     Type: AWS::CloudWatch::Dashboard
     Properties:

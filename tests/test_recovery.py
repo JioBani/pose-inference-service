@@ -138,7 +138,7 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
             [entry["type"] for entry in fatal["trace"]], ["FatalInferenceError", "SingleImageOOM"]
         )
         self.assertTrue(any("dispatch" in f for f in fatal["trace"][0]["frames"]))
-        self.assertIn("fixture OOM", fatal["trace"][1]["detail"])
+        self.assertNotIn("detail", fatal["trace"][1])
 
     async def test_large_only_oom_does_not_increment_streak(self):
         self.engine.core.predict = Mock(side_effect=MemoryError("allocation"))
@@ -188,6 +188,27 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsInstance(failure, ModelError)
             self.assertEqual(self.engine.consecutive_errors, expected)
 
+    async def test_main_watchdog_excludes_reference_occupancy(self):
+        loop = asyncio.get_running_loop()
+        self.engine.timeout = 0.025
+        self.engine.reference_work = loop.create_future()
+        loop.call_later(0.09, self.engine.reference_work.set_result, None)
+        self.engine._predict = AsyncMock(return_value=[{}])
+        self.assertEqual(await self.engine.predict([0]), [{}])
+
+        async def stall(_):
+            await asyncio.sleep(2)
+
+        self.engine._predict = stall
+        with self.assertRaises(FatalInferenceError):
+            await self.engine.predict([0])
+
+    async def test_permanent_reference_occupancy_is_fatal(self):
+        self.engine.reference_work = asyncio.get_running_loop().create_future()
+        with self.assertRaisesRegex(FatalInferenceError, "occupied"):
+            await self.engine.await_reference_release(0.015)
+        self.engine.reference_work.cancel()
+
     async def test_timeout_ignores_unfinished_stage_metrics(self):
         release = threading.Event()
         entered = threading.Event()
@@ -206,7 +227,7 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
 
         self.engine.core.predict = predict
         self.engine.timeout = 0.2
-        self.batcher.metrics.stages = UnavailableMetrics()
+        self.batcher.metrics.stage_ms = UnavailableMetrics()
         reply = self.batcher.queue.admit(0)
         try:
             with self.assertRaisesRegex(FatalInferenceError, "inference timeout"):

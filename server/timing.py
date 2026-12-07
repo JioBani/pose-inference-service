@@ -5,10 +5,10 @@ from time import perf_counter
 
 stages: ContextVar[dict[str, float] | None] = ContextVar("batch_stages", default=None)
 _NAMES = {
-    "det_pipeline": "detector",
+    "det_pipeline": "preprocess",
     "det_test_step_including_data_preprocessor": "detector",
-    "select_boxes": "detector",
-    "pose_pipeline": "pose",
+    "select_boxes": "postprocess",
+    "pose_pipeline": "preprocess",
     "pose_test_step_including_data_preprocessor": "pose",
     "postprocess": "postprocess",
     "decode": "decode",

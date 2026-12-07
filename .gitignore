@@ -39,3 +39,4 @@ build/
 *.onnx
 *.engine
 *.log
+.ruff_cache/
